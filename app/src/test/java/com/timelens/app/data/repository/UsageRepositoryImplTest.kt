@@ -175,4 +175,76 @@ class UsageRepositoryImplTest {
         coVerify { dailyUsageDao.deleteOlderThan(any()) }
         coVerify { appDailyUsageDao.deleteOlderThan(any()) }
     }
+
+    @Test
+    fun `getTrend batches app daily usage lookup with getByDates instead of N+1 getByDate calls`() = runTest {
+        val day1 = DailyUsageEntity(
+            date = "2026-11-25",
+            totalScreenTimeMs = 7200000L,
+            totalUnlocks = 30,
+            longestSessionMs = 1800000L,
+            longestSessionApp = "com.app.a",
+            topAppPackage = "com.app.a",
+            topAppTimeMs = 3600000L,
+            totalSessions = 8,
+            peakHour = 20
+        )
+        val day2 = DailyUsageEntity(
+            date = "2026-11-26",
+            totalScreenTimeMs = 5400000L,
+            totalUnlocks = 22,
+            longestSessionMs = 1200000L,
+            longestSessionApp = "com.app.b",
+            topAppPackage = "com.app.b",
+            topAppTimeMs = 2400000L,
+            totalSessions = 6,
+            peakHour = 21
+        )
+        val appA = AppDailyUsageEntity(
+            date = "2026-11-25",
+            packageName = "com.app.a",
+            appName = "App A",
+            totalTimeMs = 3600000L,
+            sessionCount = 4,
+            longestSessionMs = 1800000L,
+            category = "SOCIAL"
+        )
+        val appB = AppDailyUsageEntity(
+            date = "2026-11-26",
+            packageName = "com.app.b",
+            appName = "App B",
+            totalTimeMs = 2400000L,
+            sessionCount = 3,
+            longestSessionMs = 1200000L,
+            category = "PRODUCTIVITY"
+        )
+
+        coEvery { dailyUsageDao.getByDate(any()) } returns day1
+        every { dataSource.getEventsForRange(any(), any()) } returns emptyList()
+        coEvery { dailyUsageDao.getLastDays(7) } returns listOf(day2, day1)
+        coEvery { appDailyUsageDao.getByDates(listOf("2026-11-26", "2026-11-25")) } returns listOf(appB, appA)
+        every { dataSource.getAppName(any()) } answers { firstArg() }
+
+        val trend = repository.getTrend(7)
+
+        assertEquals(2, trend.size)
+        assertEquals(LocalDate.of(2026, 11, 25), trend[0].date)
+        assertEquals("App A", trend[0].topApps.first().appName)
+        assertEquals(LocalDate.of(2026, 11, 26), trend[1].date)
+        assertEquals("App B", trend[1].topApps.first().appName)
+        coVerify(exactly = 1) { appDailyUsageDao.getByDates(listOf("2026-11-26", "2026-11-25")) }
+        coVerify(exactly = 0) { appDailyUsageDao.getByDate(any()) }
+    }
+
+    @Test
+    fun `getTodaySummary reuses short TTL cache without re-querying UsageEvents`() = runTest {
+        every { dataSource.getDailyEvents() } returns emptyList()
+
+        val first = repository.getTodaySummary()
+        val second = repository.getTodaySummary()
+
+        assertEquals(first, second)
+        verify(exactly = 1) { dataSource.getDailyEvents() }
+        coVerify(exactly = 1) { dailyUsageDao.saveDayWithApps(any(), any()) }
+    }
 }

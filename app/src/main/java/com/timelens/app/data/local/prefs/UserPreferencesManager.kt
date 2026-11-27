@@ -88,10 +88,12 @@ class UserPreferencesManager(
     }
 
     fun setThemeMode(mode: com.timelens.app.domain.model.ThemeMode) {
-        prefs.edit().putString("theme_mode", mode.name).apply()
-        _themeMode.value = mode
         val isDark = mode != com.timelens.app.domain.model.ThemeMode.LIGHT
-        prefs.edit().putBoolean("dark_theme_enabled", isDark).apply()
+        prefs.edit()
+            .putString("theme_mode", mode.name)
+            .putBoolean("dark_theme_enabled", isDark)
+            .apply()
+        _themeMode.value = mode
         _darkThemeEnabled.value = isDark
     }
 

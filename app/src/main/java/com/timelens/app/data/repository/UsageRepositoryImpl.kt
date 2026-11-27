@@ -37,7 +37,14 @@ class UsageRepositoryImpl @Inject constructor(
     @Volatile
     private var cachedTodayFetchMs: Long = 0L
 
+    @Volatile
+    private var cachedTodaySummary: DaySummary? = null
+
+    @Volatile
+    private var cachedTodaySummaryFetchMs: Long = 0L
+
     private val cacheTtlMs = 15_000L
+    private val summaryCacheTtlMs = 5_000L
 
     private companion object {
         const val MAX_RETENTION_DAYS = 30
@@ -53,6 +60,12 @@ class UsageRepositoryImpl @Inject constructor(
 
     override suspend fun getTodaySummary(): DaySummary = withContext(Dispatchers.IO) {
         val today = LocalDate.now()
+        val now = System.currentTimeMillis()
+        val existingSummary = cachedTodaySummary
+        if (existingSummary != null && existingSummary.date == today && (now - cachedTodaySummaryFetchMs) < summaryCacheTtlMs) {
+            return@withContext existingSummary
+        }
+
         val startMs = startOfDayMillis(today)
         val events = dataSource.getDailyEvents()
         val metrics = SessionCalculator.calculateMetrics(
@@ -64,7 +77,7 @@ class UsageRepositoryImpl @Inject constructor(
 
         cachedTodayEvents = events
         cachedTodayMetrics = metrics
-        cachedTodayFetchMs = System.currentTimeMillis()
+        cachedTodayFetchMs = now
 
         val validEntries = metrics.appUsageMap.entries
             .filter { it.value > 0L }
@@ -107,8 +120,10 @@ class UsageRepositoryImpl @Inject constructor(
             totalSessions = metrics.totalSessions
         )
 
-        // Save immediately for persistency
+        // Save immediately for persistency and update short-TTL summary cache
         saveDaySummary(summary)
+        cachedTodaySummary = summary
+        cachedTodaySummaryFetchMs = System.currentTimeMillis()
 
         summary
     }
@@ -174,8 +189,11 @@ class UsageRepositoryImpl @Inject constructor(
         val safeDays = days.coerceIn(1, MAX_RETENTION_DAYS)
         syncRealHistoricalDays()
         val entities = dailyUsageDao.getLastDays(safeDays)
+        if (entities.isEmpty()) return@withContext emptyList()
+
+        val appsByDate = appDailyUsageDao.getByDates(entities.map { it.date }).groupBy { it.date }
         entities.map { entity ->
-            val appEntities = appDailyUsageDao.getByDate(entity.date).distinctBy { it.packageName }
+            val appEntities = appsByDate[entity.date].orEmpty().distinctBy { it.packageName }
             val topApps = appEntities.take(5).map { appEntity ->
                 appEntity.toDomain(icon = null)
             }

@@ -5,8 +5,5 @@
 -keep class javax.inject.** { *; }
 -keep class * extends dagger.hilt.android.internal.managers.ComponentSupplier { *; }
 
-# Keep Room entities
+# Keep Room entities & DAOs
 -keep class com.timelens.app.data.local.db.** { *; }
-
-# Keep Vico chart classes
--keep class com.patrykandpatrick.vico.** { *; }

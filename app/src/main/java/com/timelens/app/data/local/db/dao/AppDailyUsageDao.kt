@@ -16,6 +16,9 @@ interface AppDailyUsageDao {
     @Query("SELECT * FROM app_daily_usage WHERE date = :date ORDER BY totalTimeMs DESC")
     suspend fun getByDate(date: String): List<AppDailyUsageEntity>
 
+    @Query("SELECT * FROM app_daily_usage WHERE date IN (:dates) ORDER BY date DESC, totalTimeMs DESC")
+    suspend fun getByDates(dates: List<String>): List<AppDailyUsageEntity>
+
     @Query("SELECT * FROM app_daily_usage WHERE date = :date ORDER BY totalTimeMs DESC LIMIT :limit")
     suspend fun getTopApps(date: String, limit: Int = 5): List<AppDailyUsageEntity>
 
