@@ -327,4 +327,82 @@ class SessionCalculatorTest {
         // Because currentHour = 23 evaluates the full 8..21 window, hour 20 (with 0 usage) is chosen
         assertEquals(20, pastDayMetrics.productiveHour)
     }
+
+    @Test
+    fun `calculateMetrics splits sessions when pause exceeds MAX_MERGEABLE_PAUSE_MS`() {
+        val startTimeMs = 10_000L
+        val events = listOf(
+            UsageEventModel("com.whatsapp", 1, 20_000L),
+            UsageEventModel("com.whatsapp", 2, 50_000L), // pause of 20s (> 5s)
+            UsageEventModel("com.whatsapp", 1, 70_000L),
+            UsageEventModel("com.whatsapp", 16, 100_000L)
+        )
+
+        val metrics = SessionCalculator.calculateMetricsFromModels(
+            eventsList = events,
+            startTimeMs = startTimeMs,
+            evalCurrentTime = 110_000L
+        )
+
+        assertEquals(60_000L, metrics.appUsageMap["com.whatsapp"])
+        assertEquals(2, metrics.appSessionCountMap["com.whatsapp"])
+        assertEquals(30_000L, metrics.longestSessionMs)
+    }
+
+    @Test
+    fun `calculateMetrics discards orphaned open session on historical non-live day`() {
+        val startTimeMs = 0L
+        val endTimeMs = 86_399_999L
+        val events = listOf(
+            UsageEventModel("com.whatsapp", 1, 10_000L),
+            UsageEventModel("com.whatsapp", 2, 70_000L), // valid closed session: 60s
+            UsageEventModel("com.instagram.android", 1, 120_000L) // orphaned without pause/close
+        )
+
+        val metrics = SessionCalculator.calculateMetricsFromModels(
+            eventsList = events,
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            evalCurrentTime = endTimeMs,
+            currentHour = 23,
+            isLiveDay = false
+        )
+
+        assertEquals(60_000L, metrics.appUsageMap["com.whatsapp"])
+        assertNull(metrics.appUsageMap["com.instagram.android"])
+        assertEquals(1, metrics.totalSessions)
+    }
+
+    @Test
+    fun `calculateProductiveHour does not return future hours before 08_00`() {
+        val productiveAt3Am = SessionCalculator.calculateProductiveHour(
+            hourUsageMap = mapOf(0 to 60_000L, 1 to 10_000L, 2 to 0L, 3 to 5_000L),
+            currentHour = 3
+        )
+        assertTrue(productiveAt3Am in 0..3)
+        assertEquals(2, productiveAt3Am)
+    }
+
+    @Test
+    fun `extractAppSessionsFromModels returns individual sessions clamped to day start`() {
+        val dayStart = 100_000L
+        val events = listOf(
+            UsageEventModel("com.youtube", 1, 80_000L),
+            UsageEventModel("com.youtube", 2, 130_000L), // clamped to 100_000..130_000 = 30s
+            UsageEventModel("com.youtube", 1, 200_000L),
+            UsageEventModel("com.youtube", 16, 260_000L) // 60s
+        )
+
+        val sessions = SessionCalculator.extractAppSessionsFromModels(
+            eventsList = events,
+            targetPackage = "com.youtube",
+            appName = "YouTube",
+            startTimeMs = dayStart,
+            evalCurrentTime = 300_000L
+        )
+
+        assertEquals(2, sessions.size)
+        assertEquals(30_000L, sessions[0].durationMs)
+        assertEquals(60_000L, sessions[1].durationMs)
+    }
 }

@@ -1,6 +1,9 @@
 package com.timelens.app.presentation.screens.history
 
+import com.timelens.app.data.local.prefs.UserPreferencesManager
 import com.timelens.app.domain.model.DaySummary
+import com.timelens.app.domain.usecase.CalculateHistoryInsightsUseCase
+import com.timelens.app.fakes.FakePreferencesHelper
 import com.timelens.app.fakes.FakeUsageRepository
 import com.timelens.app.fakes.MainDispatcherRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -18,18 +21,30 @@ class HistoryViewModelTest {
     val mainDispatcherRule = MainDispatcherRule()
 
     private lateinit var fakeRepository: FakeUsageRepository
+    private lateinit var prefsManager: UserPreferencesManager
+    private lateinit var calculateHistoryInsightsUseCase: CalculateHistoryInsightsUseCase
 
     @Before
     fun setUp() {
         fakeRepository = FakeUsageRepository()
+        prefsManager = FakePreferencesHelper.createFakeUserPreferencesManager()
+        calculateHistoryInsightsUseCase = CalculateHistoryInsightsUseCase()
+    }
+
+    private fun createViewModel(): HistoryViewModel {
+        return HistoryViewModel(
+            repository = fakeRepository,
+            prefsManager = prefsManager,
+            calculateHistoryInsightsUseCase = calculateHistoryInsightsUseCase
+        )
     }
 
     @Test
     fun `initialization loads weekly trend data successfully`() = runTest {
-        val weekData = (1..7).map { i ->
+        val weekData = (0..6).map { i ->
             DaySummary(
-                date = LocalDate.now().minusDays(i.toLong()),
-                totalScreenTimeMs = i * 3600000L,
+                date = LocalDate.now().minusDays((6 - i).toLong()),
+                totalScreenTimeMs = (i + 1) * 3600000L,
                 totalUnlocks = 15,
                 topApps = emptyList(),
                 longestSession = null,
@@ -40,19 +55,20 @@ class HistoryViewModelTest {
         }
         fakeRepository.weeklyTrendList.addAll(weekData)
 
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
 
         val state = viewModel.uiState.value
         assertTrue(state is HistoryUiState.Success)
         val success = state as HistoryUiState.Success
         assertEquals(7, success.weeklyData.size)
+        assertTrue(success.insights.bestStreakDays >= 1)
     }
 
     @Test
     fun `when repository throws error, uiState becomes Error`() = runTest {
         fakeRepository.shouldThrowError = true
 
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
 
         val state = viewModel.uiState.value
         assertTrue(state is HistoryUiState.Error)
@@ -62,7 +78,7 @@ class HistoryViewModelTest {
 
     @Test
     fun `refresh updates weekly data and resets isRefreshing`() = runTest {
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
         assertFalse(viewModel.isRefreshing.value)
 
         viewModel.refresh()
@@ -85,21 +101,22 @@ class HistoryViewModelTest {
     }
 
     @Test
-    fun `default range is 7 days`() = runTest {
+    fun `default range is 7 days and computes full 30-day insights`() = runTest {
         fakeRepository.weeklyTrendList.addAll(buildDays(30))
 
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
 
         assertEquals(7, viewModel.rangeDays.value)
-        assertEquals(7, fakeRepository.lastRequestedTrendDays)
+        assertEquals(30, fakeRepository.lastRequestedTrendDays)
         val success = viewModel.uiState.value as HistoryUiState.Success
         assertEquals(7, success.weeklyData.size)
+        assertNotNull(success.insights.weekComparison)
     }
 
     @Test
-    fun `setRange 14 and 30 reloads data with the wider window`() = runTest {
+    fun `setRange 14 and 30 slices visible window while keeping insights`() = runTest {
         fakeRepository.weeklyTrendList.addAll(buildDays(30))
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
 
         viewModel.setRange(14)
         assertEquals(14, viewModel.rangeDays.value)
@@ -113,23 +130,22 @@ class HistoryViewModelTest {
     @Test
     fun `setRange ignores unsupported values`() = runTest {
         fakeRepository.weeklyTrendList.addAll(buildDays(30))
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
 
         viewModel.setRange(99)
 
         assertEquals(7, viewModel.rangeDays.value)
-        assertEquals(7, fakeRepository.lastRequestedTrendDays)
+        assertEquals(7, (viewModel.uiState.value as HistoryUiState.Success).weeklyData.size)
     }
 
     @Test
     fun `refresh keeps the selected range`() = runTest {
         fakeRepository.weeklyTrendList.addAll(buildDays(30))
-        val viewModel = HistoryViewModel(fakeRepository)
+        val viewModel = createViewModel()
         viewModel.setRange(30)
 
         viewModel.refresh()
 
-        assertEquals(30, fakeRepository.lastRequestedTrendDays)
         assertEquals(30, (viewModel.uiState.value as HistoryUiState.Success).weeklyData.size)
     }
 }

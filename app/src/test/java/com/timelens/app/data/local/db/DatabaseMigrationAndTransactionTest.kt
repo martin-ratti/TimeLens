@@ -48,6 +48,8 @@ class DatabaseMigrationAndTransactionTest {
 
             override suspend fun getByDate(date: String): DailyUsageEntity? = null
             override suspend fun getLastDays(limit: Int): List<DailyUsageEntity> = emptyList()
+            override suspend fun getAllDays(): List<DailyUsageEntity> = emptyList()
+            override suspend fun getAllDates(): List<String> = emptyList()
             override fun observeWeeklyTrend(): Flow<List<DailyUsageEntity>> = emptyFlow()
             override suspend fun getAverageScreenTime(fromDate: String): Long? = null
             override suspend fun deleteOlderThan(beforeDate: String) {}

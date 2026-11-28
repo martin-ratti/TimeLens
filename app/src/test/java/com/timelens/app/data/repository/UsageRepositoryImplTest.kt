@@ -5,9 +5,8 @@ import com.timelens.app.data.local.db.dao.DailyUsageDao
 import com.timelens.app.data.local.db.entity.AppDailyUsageEntity
 import com.timelens.app.data.local.db.entity.DailyUsageEntity
 import com.timelens.app.data.local.usage.UsageDataSource
-import com.timelens.app.domain.model.AppCategory
 import com.timelens.app.domain.model.DaySummary
-import com.timelens.app.domain.model.Session
+import com.timelens.app.domain.util.UsageEventModel
 import io.mockk.*
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -15,6 +14,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import java.time.LocalDate
+import java.time.ZoneId
 
 class UsageRepositoryImplTest {
 
@@ -28,6 +28,9 @@ class UsageRepositoryImplTest {
         dataSource = mockk(relaxed = true)
         dailyUsageDao = mockk(relaxed = true)
         appDailyUsageDao = mockk(relaxed = true)
+        every { dataSource.hasUsagePermission() } returns true
+        every { dataSource.isAppEligibleForStats(any()) } returns true
+        every { dataSource.getAppName(any()) } answers { firstArg() }
 
         repository = UsageRepositoryImpl(
             dataSource = dataSource,
@@ -121,14 +124,22 @@ class UsageRepositoryImplTest {
     }
 
     @Test
-    fun `getSessions returns emptyList`() = runTest {
-        val sessions = repository.getSessions("com.app.one", LocalDate.now())
-        assertTrue(sessions.isEmpty())
+    fun `getSessions extracts real sessions for target package`() = runTest {
+        val today = LocalDate.now()
+        val startMs = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        every { dataSource.getEventModelsForRange(any(), any()) } returns listOf(
+            UsageEventModel("com.app.one", 1, startMs + 60_000L),
+            UsageEventModel("com.app.one", 2, startMs + 240_000L)
+        )
+
+        val sessions = repository.getSessions("com.app.one", today)
+
+        assertEquals(1, sessions.size)
+        assertEquals(180_000L, sessions.first().durationMs)
     }
 
     @Test
     fun `getWeeklyTrend returns only real existing days and does not invent fake days`() = runTest {
-        // Given that db has only today, and android has no historical events
         val today = LocalDate.now()
         val todayEntity = DailyUsageEntity(
             date = today.toString(),
@@ -142,14 +153,10 @@ class UsageRepositoryImplTest {
             peakHour = 15
         )
 
-        coEvery { dailyUsageDao.getByDate(today.toString()) } returns todayEntity
-        // For past days, db returns null
-        coEvery { dailyUsageDao.getByDate(neq(today.toString())) } returns null
-        // Android has NO past events
-        every { dataSource.getEventsForRange(any(), any()) } returns emptyList()
-        // db getLastDays returns only today
+        coEvery { dailyUsageDao.getAllDates() } returns listOf(today.toString())
+        every { dataSource.getEventModelsForRange(any(), any()) } returns emptyList()
         coEvery { dailyUsageDao.getLastDays(7) } returns listOf(todayEntity)
-        coEvery { appDailyUsageDao.getByDate(today.toString()) } returns emptyList()
+        coEvery { appDailyUsageDao.getByDates(any()) } returns emptyList()
 
         val trend = repository.getWeeklyTrend()
 
@@ -157,23 +164,24 @@ class UsageRepositoryImplTest {
         assertEquals(today, trend[0].date)
         assertEquals(25, trend[0].totalUnlocks)
         assertEquals(3600000L, trend[0].totalScreenTimeMs)
-        // Verify no fake inserts occurred for past days
         coVerify(exactly = 0) { dailyUsageDao.insertOrUpdate(match { it.date != today.toString() }) }
     }
 
     @Test
-    fun `getWeeklyTrend purges artificial records and old records automatically`() = runTest {
-        every { dataSource.getEventsForRange(any(), any()) } returns emptyList()
+    fun `getWeeklyTrend purges artificial records and queries existing dates in single batch`() = runTest {
+        every { dataSource.getEventModelsForRange(any(), any()) } returns emptyList()
+        coEvery { dailyUsageDao.getAllDates() } returns emptyList()
         coEvery { dailyUsageDao.getLastDays(7) } returns emptyList()
 
         repository.getWeeklyTrend()
 
-        // Verify that the artificial, duplicate and orphaned records were purged
         coVerify { dailyUsageDao.deleteArtificialRecords() }
         coVerify { appDailyUsageDao.deleteOrphanedRecords() }
         coVerify { appDailyUsageDao.deleteDuplicateRecords() }
         coVerify { dailyUsageDao.deleteOlderThan(any()) }
         coVerify { appDailyUsageDao.deleteOlderThan(any()) }
+        coVerify(exactly = 1) { dailyUsageDao.getAllDates() }
+        coVerify(exactly = 0) { dailyUsageDao.getByDate(any()) }
     }
 
     @Test
@@ -219,11 +227,10 @@ class UsageRepositoryImplTest {
             category = "PRODUCTIVITY"
         )
 
-        coEvery { dailyUsageDao.getByDate(any()) } returns day1
-        every { dataSource.getEventsForRange(any(), any()) } returns emptyList()
+        coEvery { dailyUsageDao.getAllDates() } returns listOf("2026-11-25", "2026-11-26")
+        every { dataSource.getEventModelsForRange(any(), any()) } returns emptyList()
         coEvery { dailyUsageDao.getLastDays(7) } returns listOf(day2, day1)
         coEvery { appDailyUsageDao.getByDates(listOf("2026-11-26", "2026-11-25")) } returns listOf(appB, appA)
-        every { dataSource.getAppName(any()) } answers { firstArg() }
 
         val trend = repository.getTrend(7)
 
@@ -238,13 +245,31 @@ class UsageRepositoryImplTest {
 
     @Test
     fun `getTodaySummary reuses short TTL cache without re-querying UsageEvents`() = runTest {
-        every { dataSource.getDailyEvents() } returns emptyList()
+        every { dataSource.getDailyEventModels(any()) } returns emptyList()
 
         val first = repository.getTodaySummary()
         val second = repository.getTodaySummary()
 
         assertEquals(first, second)
-        verify(exactly = 1) { dataSource.getDailyEvents() }
+        verify(exactly = 1) { dataSource.getDailyEventModels(any()) }
         coVerify(exactly = 1) { dailyUsageDao.saveDayWithApps(any(), any()) }
+    }
+
+    @Test
+    fun `getTodaySummary with includeIcons false skips icon decoding and skips DB write without permission`() = runTest {
+        val today = LocalDate.now()
+        val startMs = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        every { dataSource.hasUsagePermission() } returns false
+        every { dataSource.getDailyEventModels(any()) } returns listOf(
+            UsageEventModel("com.whatsapp", 1, startMs + 1000L),
+            UsageEventModel("com.whatsapp", 2, startMs + 61_000L)
+        )
+
+        val summary = repository.getTodaySummary(includeIcons = false)
+
+        assertEquals(1, summary.topApps.size)
+        assertNull(summary.topApps.first().icon)
+        verify(exactly = 0) { dataSource.getAppIconBitmap(any()) }
+        coVerify(exactly = 0) { dailyUsageDao.saveDayWithApps(any(), any()) }
     }
 }

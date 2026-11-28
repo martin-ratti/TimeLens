@@ -8,7 +8,11 @@ class FakeSharedPreferences : SharedPreferences {
 
     override fun getAll(): MutableMap<String, *> = map
     override fun getString(key: String?, defValue: String?): String? = map[key] as? String ?: defValue
-    override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? {
+        val stored = map[key] as? Set<String> ?: return defValues
+        return HashSet(stored)
+    }
     override fun getInt(key: String?, defValue: Int): Int = map[key] as? Int ?: defValue
     override fun getLong(key: String?, defValue: Long): Long = map[key] as? Long ?: defValue
     override fun getFloat(key: String?, defValue: Float): Float = map[key] as? Float ?: defValue
@@ -20,10 +24,17 @@ class FakeSharedPreferences : SharedPreferences {
 
     class FakeEditor(private val map: MutableMap<String, Any>) : SharedPreferences.Editor {
         override fun putString(key: String?, value: String?): SharedPreferences.Editor {
-            value?.let { map[key!!] = it }
+            if (key != null) {
+                if (value == null) map.remove(key) else map[key] = value
+            }
             return this
         }
-        override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = this
+        override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor {
+            if (key != null) {
+                if (values == null) map.remove(key) else map[key] = HashSet(values)
+            }
+            return this
+        }
         override fun putInt(key: String?, value: Int): SharedPreferences.Editor {
             map[key!!] = value
             return this

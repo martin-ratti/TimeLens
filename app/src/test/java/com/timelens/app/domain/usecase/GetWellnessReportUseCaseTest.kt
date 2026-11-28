@@ -167,4 +167,28 @@ class GetWellnessReportUseCaseTest {
         assertTrue(socialInsight?.message?.contains("TikTok") == true)
         assertTrue(socialInsight?.actionTip?.contains("TikTok") == true)
     }
+
+    @Test
+    fun `when zero screen time and peakHour 0, night peak insight and -15 penalty are NOT applied`() {
+        val emptySummary = DaySummary(
+            date = LocalDate.now(),
+            totalScreenTimeMs = 0L,
+            totalUnlocks = 0,
+            topApps = emptyList(),
+            longestSession = null,
+            peakHour = 0,
+            productiveHour = 0,
+            totalSessions = 0
+        )
+
+        val report = useCase(
+            summary = emptySummary,
+            yesterday = null,
+            goalHours = 6,
+            isNightReview = false
+        )
+
+        assertNull(report.allInsights.find { it.id == "night_peak" })
+        assertEquals(100, report.overallScore)
+    }
 }

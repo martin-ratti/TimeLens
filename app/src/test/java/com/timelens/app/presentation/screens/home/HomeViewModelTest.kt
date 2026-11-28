@@ -121,4 +121,18 @@ class HomeViewModelTest {
         val state = viewModel.uiState.value
         assertTrue(state is HomeUiState.Success)
     }
+
+    @Test
+    fun `appLimits changes propagate to HomeUiState Success`() = runTest {
+        fakeRepository.hasPermission = true
+        val viewModel = createViewModel()
+
+        viewModel.setAppLimit("com.instagram.android", 45)
+        var state = viewModel.uiState.value as HomeUiState.Success
+        assertEquals(45, state.appLimits["com.instagram.android"])
+
+        viewModel.removeAppLimit("com.instagram.android")
+        state = viewModel.uiState.value as HomeUiState.Success
+        assertFalse("com.instagram.android" in state.appLimits)
+    }
 }

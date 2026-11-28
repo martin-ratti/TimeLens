@@ -89,4 +89,36 @@ class WorkersAndNavigationValidationTest {
         assertNull(MainActivity.sanitizeNavRoute("app_detail/../../secret"))
         assertNull(MainActivity.sanitizeNavRoute("unknown_route"))
     }
+
+    @Test
+    fun `NotificationWorkScheduler calculates delay for custom summary time`() {
+        val now = LocalDateTime.of(2026, 10, 15, 20, 0, 0)
+        val delay = NotificationWorkScheduler.calculateNextSummaryDelayMillis(
+            hour = 21,
+            minute = 30,
+            now = now,
+            forceNextDay = false
+        )
+        assertEquals(90 * 60_000L, delay)
+    }
+
+    @Test
+    fun `DailySummaryWorker accepts dynamic window around configured summaryHour`() {
+        assertTrue(DailySummaryWorker.isWithinNightSummaryWindow(hour = 19, summaryHour = 20))
+        assertTrue(DailySummaryWorker.isWithinNightSummaryWindow(hour = 23, summaryHour = 20))
+        assertFalse(DailySummaryWorker.isWithinNightSummaryWindow(hour = 10, summaryHour = 20))
+    }
+
+    @Test
+    fun `UsageAlertWorker evaluates custom quiet hours across midnight and daytime`() {
+        // Overnight: 23:00 .. 08:00
+        assertTrue(UsageAlertWorker.isQuietSleepHour(23, startHour = 23, endHour = 8))
+        assertTrue(UsageAlertWorker.isQuietSleepHour(3, startHour = 23, endHour = 8))
+        assertFalse(UsageAlertWorker.isQuietSleepHour(8, startHour = 23, endHour = 8))
+        assertFalse(UsageAlertWorker.isQuietSleepHour(15, startHour = 23, endHour = 8))
+
+        // Daytime range: 13:00 .. 16:00
+        assertTrue(UsageAlertWorker.isQuietSleepHour(14, startHour = 13, endHour = 16))
+        assertFalse(UsageAlertWorker.isQuietSleepHour(16, startHour = 13, endHour = 16))
+    }
 }

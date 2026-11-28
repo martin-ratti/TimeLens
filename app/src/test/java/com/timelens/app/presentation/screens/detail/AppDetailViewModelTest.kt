@@ -2,6 +2,7 @@ package com.timelens.app.presentation.screens.detail
 
 import androidx.lifecycle.SavedStateHandle
 import com.timelens.app.data.local.prefs.UserPreferencesManager
+import com.timelens.app.domain.model.AppCategory
 import com.timelens.app.fakes.FakePreferencesHelper
 import com.timelens.app.fakes.FakeUsageRepository
 import com.timelens.app.fakes.MainDispatcherRule
@@ -98,5 +99,31 @@ class AppDetailViewModelTest {
         assertTrue(state is AppDetailUiState.Error)
         val error = state as AppDetailUiState.Error
         assertEquals("No se especificó la aplicación", error.message)
+    }
+
+    @Test
+    fun `setCustomCategory resetCustomCategory and toggleIgnored update prefs and invalidate cache`() = runTest {
+        val savedStateHandle = SavedStateHandle(mapOf("packageName" to "com.instagram.android"))
+        val viewModel = AppDetailViewModel(
+            savedStateHandle = savedStateHandle,
+            repository = fakeRepository,
+            prefsManager = prefsManager
+        )
+
+        viewModel.setCustomCategory(AppCategory.PRODUCTIVITY)
+        assertEquals(AppCategory.PRODUCTIVITY, viewModel.customCategory.value)
+        assertEquals(1, fakeRepository.cacheInvalidatedCount)
+
+        viewModel.resetCustomCategory()
+        assertNull(viewModel.customCategory.value)
+        assertEquals(2, fakeRepository.cacheInvalidatedCount)
+
+        viewModel.toggleIgnored(true)
+        assertTrue(viewModel.isIgnored.value)
+        assertEquals(3, fakeRepository.cacheInvalidatedCount)
+
+        viewModel.toggleIgnored(false)
+        assertFalse(viewModel.isIgnored.value)
+        assertEquals(4, fakeRepository.cacheInvalidatedCount)
     }
 }

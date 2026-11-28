@@ -2,19 +2,23 @@ package com.timelens.app.presentation.screens.settings
 
 import android.content.Context
 import android.content.Intent
-import com.timelens.app.data.local.db.dao.DailyUsageDao
-import com.timelens.app.data.local.db.entity.DailyUsageEntity
 import com.timelens.app.data.local.prefs.UserPreferencesManager
+import com.timelens.app.domain.model.AppCategory
+import com.timelens.app.domain.model.DaySummary
+import com.timelens.app.domain.model.ThemeMode
 import com.timelens.app.fakes.FakePreferencesHelper
+import com.timelens.app.fakes.FakeUsageRepository
 import com.timelens.app.fakes.MainDispatcherRule
 import com.timelens.app.notification.TimeLensNotificationManager
 import com.timelens.app.worker.NotificationWorkScheduler
 import io.mockk.*
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import java.time.LocalDate
 
 class SettingsViewModelTest {
 
@@ -22,7 +26,7 @@ class SettingsViewModelTest {
     val mainDispatcherRule = MainDispatcherRule()
 
     private lateinit var prefsManager: UserPreferencesManager
-    private lateinit var dailyUsageDao: DailyUsageDao
+    private lateinit var fakeRepository: FakeUsageRepository
     private lateinit var notificationManager: TimeLensNotificationManager
     private lateinit var context: Context
     private lateinit var viewModel: SettingsViewModel
@@ -31,19 +35,19 @@ class SettingsViewModelTest {
     fun setUp() {
         mockkObject(NotificationWorkScheduler)
 
-        every { NotificationWorkScheduler.scheduleAll(any()) } just Runs
+        every { NotificationWorkScheduler.scheduleAll(any(), any(), any(), any()) } just Runs
+        every { NotificationWorkScheduler.scheduleDailySummary(any(), any(), any(), any(), any()) } just Runs
         every { NotificationWorkScheduler.cancelAll(any()) } just Runs
         every { NotificationWorkScheduler.triggerImmediateDailySummary(any()) } just Runs
-        every { NotificationWorkScheduler.triggerImmediateAlertCheck(any()) } just Runs
 
         prefsManager = FakePreferencesHelper.createFakeUserPreferencesManager()
-        dailyUsageDao = mockk(relaxed = true)
+        fakeRepository = FakeUsageRepository()
         notificationManager = mockk(relaxed = true)
         context = mockk(relaxed = true)
 
         viewModel = SettingsViewModel(
             prefsManager = prefsManager,
-            dailyUsageDao = dailyUsageDao,
+            repository = fakeRepository,
             notificationManager = notificationManager,
             context = context
         )
@@ -58,7 +62,10 @@ class SettingsViewModelTest {
     fun `initial preferences match defaults`() {
         assertEquals(6, viewModel.dailyGoalHours.value)
         assertTrue(viewModel.notificationsEnabled.value)
-        assertTrue(viewModel.darkThemeEnabled.value)
+        assertEquals(ThemeMode.DARK, viewModel.themeMode.value)
+        assertEquals(22, viewModel.summaryHour.value)
+        assertEquals(0, viewModel.summaryMinute.value)
+        assertTrue(viewModel.quietHoursEnabled.value)
     }
 
     @Test
@@ -71,12 +78,21 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `toggleDarkTheme updates preferences and state flow`() {
-        viewModel.toggleDarkTheme(false)
-        assertFalse(viewModel.darkThemeEnabled.value)
+    fun `setThemeMode updates preferences and state flow`() {
+        viewModel.setThemeMode(ThemeMode.LIGHT)
+        assertEquals(ThemeMode.LIGHT, viewModel.themeMode.value)
 
-        viewModel.toggleDarkTheme(true)
-        assertTrue(viewModel.darkThemeEnabled.value)
+        viewModel.setThemeMode(ThemeMode.SYSTEM)
+        assertEquals(ThemeMode.SYSTEM, viewModel.themeMode.value)
+    }
+
+    @Test
+    fun `setDailySummaryTime updates prefs and reschedules summary worker`() {
+        viewModel.setDailySummaryTime(21, 30)
+
+        assertEquals(21, viewModel.summaryHour.value)
+        assertEquals(30, viewModel.summaryMinute.value)
+        verify { NotificationWorkScheduler.scheduleDailySummary(context, 21, 30, false, any()) }
     }
 
     @Test
@@ -85,7 +101,7 @@ class SettingsViewModelTest {
 
         assertTrue(viewModel.notificationsEnabled.value)
         verify { notificationManager.createNotificationChannels() }
-        verify { NotificationWorkScheduler.scheduleAll(context) }
+        verify { NotificationWorkScheduler.scheduleAll(context, 22, 0, any()) }
     }
 
     @Test
@@ -113,9 +129,65 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `triggerAlertCheckTest calls NotificationWorkScheduler triggerImmediateAlertCheck`() {
-        viewModel.triggerAlertCheckTest()
-        verify { NotificationWorkScheduler.triggerImmediateAlertCheck(context) }
+    fun `ignored packages and app limits invalidate cache or update state`() {
+        viewModel.setAppLimit("com.instagram.android", 30)
+        assertEquals(30, viewModel.appLimits.value["com.instagram.android"])
+
+        viewModel.removeAppLimit("com.instagram.android")
+        assertNull(viewModel.appLimits.value["com.instagram.android"])
+
+        viewModel.addIgnoredPackage("com.test.app")
+        assertTrue("com.test.app" in viewModel.ignoredPackages.value)
+        assertEquals(1, fakeRepository.cacheInvalidatedCount)
+
+        viewModel.removeIgnoredPackage("com.test.app")
+        assertFalse("com.test.app" in viewModel.ignoredPackages.value)
+        assertEquals(2, fakeRepository.cacheInvalidatedCount)
+    }
+
+    @Test
+    fun `createBackupJson and restoreBackupJson roundtrip preferences and history`() = runTest {
+        val today = LocalDate.now()
+        fakeRepository.weeklyTrendList.add(
+            DaySummary(
+                date = today,
+                totalScreenTimeMs = 3_600_000L,
+                totalUnlocks = 18,
+                topApps = emptyList(),
+                longestSession = null,
+                peakHour = 19,
+                productiveHour = 10,
+                totalSessions = 7
+            )
+        )
+        viewModel.setDailyGoal(4)
+        viewModel.setDailySummaryTime(21, 30)
+        viewModel.setQuietHours(22, 7)
+        viewModel.setAppLimit("com.whatsapp", 45)
+        prefsManager.setCustomCategory("com.whatsapp", AppCategory.PRODUCTIVITY)
+        viewModel.addIgnoredPackage("com.spam.app")
+
+        val json = viewModel.createBackupJson()
+
+        // Mutate state before restore
+        viewModel.setDailyGoal(8)
+        viewModel.removeAppLimit("com.whatsapp")
+        fakeRepository.daySummaries.clear()
+
+        val result = viewModel.restoreBackupJson(json)
+        assertTrue(result.isSuccess)
+        val summary = result.getOrThrow()
+        assertEquals(1, summary.restoredDays)
+        assertEquals(1, summary.restoredLimits)
+        assertEquals(1, summary.restoredCategories)
+        assertEquals(1, summary.restoredIgnored)
+        assertEquals(4, viewModel.dailyGoalHours.value)
+        assertEquals(21, viewModel.summaryHour.value)
+        assertEquals(30, viewModel.summaryMinute.value)
+        assertEquals(45, viewModel.appLimits.value["com.whatsapp"])
+        assertEquals(AppCategory.PRODUCTIVITY, prefsManager.getCustomCategory("com.whatsapp"))
+        assertTrue("com.spam.app" in viewModel.ignoredPackages.value)
+        assertEquals(3_600_000L, fakeRepository.daySummaries[today]?.totalScreenTimeMs)
     }
 
     @Test
@@ -136,7 +208,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `exportDataCsv calls onEmpty when database has no records`() {
-        coEvery { dailyUsageDao.getLastDays(30) } returns emptyList()
+        fakeRepository.weeklyTrendList.clear()
 
         var emptyCalled = false
         viewModel.exportDataCsv(
@@ -156,31 +228,5 @@ class SettingsViewModelTest {
         assertEquals("\"App, Inc.\"", SettingsViewModel.sanitizeCsvCell("App, Inc."))
         assertEquals("\"App \"\"Pro\"\"\"", SettingsViewModel.sanitizeCsvCell("App \"Pro\""))
         assertEquals("com.whatsapp", SettingsViewModel.sanitizeCsvCell("com.whatsapp"))
-    }
-
-    @Test
-    fun `buildCsvContent generates valid CSV with productiveHour and sanitized cells`() {
-        val days = listOf(
-            DailyUsageEntity(
-                date = "2026-10-01",
-                totalScreenTimeMs = 3_600_000L,
-                totalUnlocks = 18,
-                longestSessionMs = 1_200_000L,
-                longestSessionApp = "com.whatsapp",
-                topAppPackage = "=malicious.pkg",
-                topAppTimeMs = 1_800_000L,
-                totalSessions = 9,
-                peakHour = 20,
-                productiveHour = 10
-            )
-        )
-
-        val csv = SettingsViewModel.buildCsvContent(days)
-        val lines = csv.trim().lines()
-
-        assertEquals(2, lines.size)
-        assertTrue(lines[0].contains("HoraProductiva"))
-        assertTrue(lines[1].contains("'=malicious.pkg"))
-        assertTrue(lines[1].contains(",10:00,"))
     }
 }

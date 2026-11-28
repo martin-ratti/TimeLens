@@ -20,25 +20,23 @@ class FakeUsageRepository : UsageRepository {
     var daySummaries = mutableMapOf<LocalDate, DaySummary>()
     var topAppsList = mutableListOf<AppUsageInfo>()
     var weeklyTrendList = mutableListOf<DaySummary>()
+    var sessionsList = mutableListOf<Session>()
     var shouldThrowError = false
+    var cacheInvalidatedCount = 0
 
-    override suspend fun getTodaySummary(): DaySummary {
+    override suspend fun getTodaySummary(includeIcons: Boolean): DaySummary {
         if (shouldThrowError) throw RuntimeException("Error en repository")
         return todaySummary
     }
 
-    override suspend fun getAppUsageToday(): List<AppUsageInfo> {
+    override suspend fun getAppUsageToday(includeIcons: Boolean): List<AppUsageInfo> {
         if (shouldThrowError) throw RuntimeException("Error en repository")
         return topAppsList
     }
 
-    override suspend fun getTopApps(limit: Int): List<AppUsageInfo> {
-        if (shouldThrowError) throw RuntimeException("Error en repository")
-        return topAppsList.take(limit)
-    }
-
     override suspend fun getSessions(packageName: String, date: LocalDate): List<Session> {
-        return emptyList()
+        if (shouldThrowError) throw RuntimeException("Error en repository")
+        return sessionsList.filter { it.packageName == packageName }
     }
 
     override suspend fun getDaySummary(date: LocalDate): DaySummary? {
@@ -70,12 +68,30 @@ class FakeUsageRepository : UsageRepository {
             longestSessionMs = 900000L,
             avgSessionMs = 450000L,
             hourlyUsageMs = (0..23).associateWith { 0L },
-            weeklyHistory = listOf("2026-09-30" to 1800000L)
+            weeklyHistory = listOf("2026-09-30" to 1800000L),
+            sessions = sessionsList
         )
     }
 
     override suspend fun saveDaySummary(summary: DaySummary) {
         daySummaries[summary.date] = summary
+    }
+
+    override suspend fun getExportableDays(limit: Int): List<DaySummary> {
+        if (shouldThrowError) throw RuntimeException("Error en repository")
+        return weeklyTrendList.takeLast(limit)
+    }
+
+    override suspend fun restoreDaySummaries(days: List<DaySummary>) {
+        days.forEach { daySummaries[it.date] = it }
+    }
+
+    override fun resolveAppName(packageName: String): String {
+        return packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+    }
+
+    override fun invalidateCache() {
+        cacheInvalidatedCount++
     }
 
     override fun hasUsagePermission(): Boolean {
