@@ -4,6 +4,41 @@ Todos los cambios notables del proyecto se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [0.7.0] — 2026-11-28
+
+### Corregido
+- 🔔 **Auto-cancelación de `DailySummaryWorker`**: Reprogramación movida al final de `doWork()` usando `ExistingWorkPolicy.APPEND_OR_REPLACE`, y `ExistingWorkPolicy.KEEP` en `TimeLensApp.onCreate()` para no cancelar notificaciones retrasadas por Doze.
+- ⏱️ **Precisión de `SessionCalculator` y `UsageDataSource`**:
+  - Lookback de 6 horas previo a las `00:00:00` para capturar sesiones que cruzan medianoche.
+  - Umbral de `5s` en `pendingPauseTime` para no fusionar pausas largas (PiP, pantalla partida, llamadas) como uso continuo.
+  - Descarte de sesiones huérfanas sin evento de cierre en días históricos para evitar picos falsos hasta `23:59:59`.
+  - Auto-exclusión explícita de TimeLens (`context.packageName`), blacklist evaluada antes que whitelist y matching preciso de Ajustes del sistema.
+  - Corrección de `peakHour == 0` en días sin uso (no penaliza -15 pts ni muestra "Pico nocturno") y `calculateProductiveHour` acotado a la hora actual durante la madrugada (`00:00..07:59`).
+- 🛡️ **Integridad en Workers y Caché**:
+  - Guards de `hasUsagePermission()` antes de persistir resúmenes en Room desde `DailySyncWorker`, `UsageAlertWorker`, `DailySummaryWorker` y `syncRealHistoricalDays()`.
+  - Verificación del retorno booleano `shown` antes de marcar alertas como enviadas en `UsageAlertWorker`.
+  - Invalidación automática de caché ante cambio de fecha y actualización de `LocalTime`/`LocalDate` en `ON_RESUME`.
+- 🎨 **UX y Sistema**:
+  - `MainActivity` actualiza `SystemBarStyle` dinámicamente al cambiar el tema.
+  - `"Ver diagnóstico del día"` desde Ajustes respeta el modo contextual (diurno vs nocturno) según la hora real.
+  - Refresco silencioso en `ON_RESUME` en Home e Historial, y verificación de `POST_NOTIFICATIONS` con redirección a Ajustes del sistema tras denegación persistente.
+
+### Optimizado
+- 🔋 **Batería y I/O en segundo plano**:
+  - `WidgetUpdateWorker` se programa únicamente cuando hay widgets activos (`onEnabled`/`onDisabled`) con intervalo de 30 min, `setRequiresBatteryNotLow(true)` y verificación de pantalla encendida.
+  - `includeIcons = false` y persistencia condicional en Room para evitar decodificar bitmaps y escrituras redundantes en Workers.
+  - Adopción de `getEventModelsForRange()`, 1 sola query `getAllDates()` en backfill acotado a 10 días y unificación de `WeeklyBarChart` en 1 único `Canvas`.
+  - Eliminación del canal fantasma `timelens_monitor` y código muerto (`GetTopAppsUseCase`, `GetWeeklyTrendUseCase`, `buildForegroundNotification`, etc.).
+
+### Agregado
+- 🎯 **Panel centralizado de Límites Activos** en Home y Ajustes + badges/progreso de límite en `AppUsageCard`.
+- 🌙 **Horario configurable de Resumen Nocturno y Horas de Silencio** en Ajustes.
+- 🏷️ **Categorías personalizadas por app y lista de Apps ignoradas** desde `AppDetailScreen` y Ajustes.
+- 🔥 **Rachas de bienestar (Streaks) y comparativa semana vs semana** en `HistoryScreen`.
+- 📍 **Línea de tiempo real de sesiones** en `AppDetailScreen` (`UsageRepository.getSessions()`).
+- 🧩 **Widgets Glance adaptativos día/noche** con tap directo al detalle de app y botón de refresh (`ActionCallback`).
+- 💾 **Backup y Restauración JSON local** de preferencias e historial, más test instrumentado `TimeLensMigrationTest` (`MigrationTestHelper`).
+
 ## [0.6.0] — 2026-09-30
 
 ### Agregado

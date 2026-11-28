@@ -1,9 +1,7 @@
 # TimeLens ProGuard Rules
+# Hilt, Room y Glance ya empaquetan sus propias consumer-proguard-rules;
+# aquí conservamos solo las reglas mínimas específicas del proyecto.
 
-# Keep Hilt generated classes
--keep class dagger.hilt.** { *; }
--keep class javax.inject.** { *; }
--keep class * extends dagger.hilt.android.internal.managers.ComponentSupplier { *; }
-
-# Keep Room entities & DAOs
--keep class com.timelens.app.data.local.db.** { *; }
+-keepclassmembers class * extends androidx.room.RoomDatabase {
+    void clearAllTables();
+}

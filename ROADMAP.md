@@ -41,7 +41,7 @@
 
 ### 1.1 Permisos
 - [x] Agregar `PACKAGE_USAGE_STATS` al AndroidManifest.xml
-- [x] Agregar `QUERY_ALL_PACKAGES` para compatibilidad completa en Android 11+
+- [x] Configurar `<queries>` acotado a apps lanzables (`ACTION_MAIN` + `CATEGORY_LAUNCHER`, sin `QUERY_ALL_PACKAGES`)
 - [x] Crear pantalla de onboarding que explique el permiso
 - [x] Implementar redirección a Ajustes del sistema
 - [x] Verificar si el permiso fue concedido al volver a la app
@@ -167,7 +167,7 @@
 - [x] Resumen diario a las 22:00 (`DailySummaryWorker`)
 - [x] Notificación de récord ("Nueva sesión más larga")
 - [x] Alerta al superar objetivo diario
-- [x] ForegroundService liviano para monitoreo (`UsageMonitorService`)
+- [x] Monitoreo periódico eficiente con WorkManager (`UsageAlertWorker` con horas de silencio configurables, sin ForegroundService permanente)
 - [x] Gestión de permisos en tiempo de ejecución (`POST_NOTIFICATIONS` en Android 13+)
 - [x] Panel de prueba y control interactivo en pantalla de Ajustes
 - [x] Tarjeta interactiva de "Resumen de Bienestar" (`WellnessSummaryCard`) en pantalla de inicio con diagnóstico en tiempo real y consejos prácticos
@@ -183,7 +183,7 @@
 
 🟡 **Prioridad: Alta**
 
-- [x] Tests unitarios completos (70 tests, 100% pasando en SessionCalculator, WellnessReport, TimeFormatter, ViewModels, Repository, Mappers, Preferences)
+- [x] Tests unitarios e instrumentados (suite JVM completa + `MigrationTestHelper` para Room `MIGRATION_1_2`)
 - [x] Cobertura exhaustiva de lógica de negocio y arquitectura limpia con JUnit 4, Kotlinx Coroutines Test y MockK
 - [x] Corrección de discrepancias en cálculo de tiempo diario y eventos superpuestos
 - [x] Optimización de rendimiento con caché en memoria en `UsageDataSource` y renderizado de ImageBitmap
