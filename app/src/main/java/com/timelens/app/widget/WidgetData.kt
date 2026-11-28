@@ -14,6 +14,7 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 
 data class WidgetApp(
+    val packageName: String = "",
     val name: String,
     val timeMs: Long,
     val icon: Bitmap?
@@ -88,16 +89,17 @@ object WidgetDataLoader {
                 }
             }
 
-            val summary = repository.getTodaySummary()
+            val summary = repository.getTodaySummary(includeIcons = true)
             WidgetUsageData(
                 totalMs = summary.totalScreenTimeMs,
                 goalHours = goal,
                 unlocks = summary.totalUnlocks,
                 topApps = summary.topApps.take(3).map { app ->
                     WidgetApp(
+                        packageName = app.packageName,
                         name = app.appName,
                         timeMs = app.totalTimeMs,
-                        icon = (app.icon as? androidx.compose.ui.graphics.ImageBitmap)?.asAndroidBitmap()
+                        icon = app.icon?.asAndroidBitmap()
                     )
                 }
             ).also {
@@ -114,7 +116,12 @@ object WidgetDataLoader {
 /** Dibuja el anillo de progreso como bitmap, porque Glance no soporta Canvas. */
 object WidgetRingRenderer {
 
-    fun render(progress: Float, color: Int, sizePx: Int = 320): Bitmap {
+    fun render(
+        progress: Float,
+        color: Int,
+        trackColor: Int = 0x22FFFFFF,
+        sizePx: Int = 320
+    ): Bitmap {
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val stroke = sizePx * 0.12f
@@ -125,7 +132,7 @@ object WidgetRingRenderer {
             style = Paint.Style.STROKE
             strokeWidth = stroke
             strokeCap = Paint.Cap.ROUND
-            this.color = 0x22FFFFFF
+            this.color = trackColor
         }
         canvas.drawArc(rect, 0f, 360f, false, trackPaint)
 

@@ -3,8 +3,10 @@ package com.timelens.app.widget
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
+import android.os.PowerManager
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.updateAll
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -12,6 +14,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
@@ -23,11 +26,20 @@ class WidgetUpdateWorker(
 
     override suspend fun doWork(): Result {
         return try {
+            val isImmediate = inputData.getBoolean(KEY_IS_IMMEDIATE, false)
+            if (!isImmediate) {
+                val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (powerManager?.isInteractive == false) {
+                    return Result.success()
+                }
+            }
+
             val glanceManager = GlanceAppWidgetManager(applicationContext)
             val ringIds = glanceManager.getGlanceIds(TimeLensRingWidget::class.java)
             val summaryIds = glanceManager.getGlanceIds(TimeLensSummaryWidget::class.java)
 
             if (ringIds.isEmpty() && summaryIds.isEmpty()) {
+                cancelPeriodic(applicationContext)
                 return Result.success()
             }
 
@@ -51,6 +63,7 @@ class WidgetUpdateWorker(
     companion object {
         private const val PERIODIC_NAME = "TimeLensWidgetPeriodicUpdate"
         private const val IMMEDIATE_NAME = "TimeLensWidgetImmediateUpdate"
+        private const val KEY_IS_IMMEDIATE = "IS_IMMEDIATE"
 
         fun hasActiveWidgets(context: Context): Boolean {
             return try {
@@ -63,12 +76,17 @@ class WidgetUpdateWorker(
                 )
                 ringIds.isNotEmpty() || summaryIds.isNotEmpty()
             } catch (e: Exception) {
-                true
+                false
             }
         }
 
         fun schedulePeriodic(context: Context) {
-            val request = PeriodicWorkRequestBuilder<WidgetUpdateWorker>(15, TimeUnit.MINUTES).build()
+            val constraints = Constraints.Builder()
+                .setRequiresBatteryNotLow(true)
+                .build()
+            val request = PeriodicWorkRequestBuilder<WidgetUpdateWorker>(30, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 PERIODIC_NAME,
                 ExistingPeriodicWorkPolicy.KEEP,
@@ -76,9 +94,15 @@ class WidgetUpdateWorker(
             )
         }
 
+        fun cancelPeriodic(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_NAME)
+        }
+
         fun refreshNow(context: Context) {
             if (!hasActiveWidgets(context)) return
-            val request = OneTimeWorkRequestBuilder<WidgetUpdateWorker>().build()
+            val request = OneTimeWorkRequestBuilder<WidgetUpdateWorker>()
+                .setInputData(workDataOf(KEY_IS_IMMEDIATE to true))
+                .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 IMMEDIATE_NAME,
                 ExistingWorkPolicy.REPLACE,
