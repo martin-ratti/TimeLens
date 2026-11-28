@@ -5,11 +5,14 @@ import com.timelens.app.data.local.db.dao.DailyUsageDao
 import com.timelens.app.data.local.db.entity.toDomain
 import com.timelens.app.data.local.db.entity.toEntity
 import com.timelens.app.data.local.usage.UsageDataSource
+import com.timelens.app.domain.model.AppDetailInfo
 import com.timelens.app.domain.model.AppUsageInfo
 import com.timelens.app.domain.model.DaySummary
 import com.timelens.app.domain.model.Session
 import com.timelens.app.domain.repository.UsageRepository
+import com.timelens.app.domain.util.MetricsResult
 import com.timelens.app.domain.util.SessionCalculator
+import com.timelens.app.domain.util.UsageEventModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -17,6 +20,7 @@ import java.time.LocalTime
 import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 
 @Singleton
 class UsageRepositoryImpl @Inject constructor(
@@ -25,14 +29,25 @@ class UsageRepositoryImpl @Inject constructor(
     private val appDailyUsageDao: AppDailyUsageDao
 ) : UsageRepository {
 
+    private data class PersistedSnapshot(
+        val date: LocalDate,
+        val totalScreenTimeMs: Long,
+        val totalUnlocks: Int,
+        val totalSessions: Int,
+        val topAppPackage: String?
+    )
+
     @Volatile
     private var lastHistoricalSyncDate: LocalDate? = null
 
     @Volatile
-    private var cachedTodayEvents: List<android.app.usage.UsageEvents.Event>? = null
+    private var cachedTodayEvents: List<UsageEventModel>? = null
 
     @Volatile
-    private var cachedTodayMetrics: com.timelens.app.domain.util.MetricsResult? = null
+    private var cachedTodayMetrics: MetricsResult? = null
+
+    @Volatile
+    private var cachedTodayDate: LocalDate? = null
 
     @Volatile
     private var cachedTodayFetchMs: Long = 0L
@@ -41,13 +56,21 @@ class UsageRepositoryImpl @Inject constructor(
     private var cachedTodaySummary: DaySummary? = null
 
     @Volatile
+    private var cachedTodaySummaryHasIcons: Boolean = false
+
+    @Volatile
     private var cachedTodaySummaryFetchMs: Long = 0L
+
+    @Volatile
+    private var lastPersistedSnapshot: PersistedSnapshot? = null
 
     private val cacheTtlMs = 15_000L
     private val summaryCacheTtlMs = 5_000L
 
     private companion object {
         const val MAX_RETENTION_DAYS = 30
+        const val MAX_USAGE_EVENTS_BACKFILL_DAYS = 10
+        const val PERSIST_TIME_DELTA_THRESHOLD_MS = 60_000L
     }
 
     private fun startOfDayMillis(date: LocalDate, zoneId: ZoneId = ZoneId.systemDefault()): Long {
@@ -58,25 +81,47 @@ class UsageRepositoryImpl @Inject constructor(
         return date.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli() - 1L
     }
 
-    override suspend fun getTodaySummary(): DaySummary = withContext(Dispatchers.IO) {
+    override fun invalidateCache() {
+        cachedTodayEvents = null
+        cachedTodayMetrics = null
+        cachedTodayDate = null
+        cachedTodayFetchMs = 0L
+        cachedTodaySummary = null
+        cachedTodaySummaryHasIcons = false
+        cachedTodaySummaryFetchMs = 0L
+        lastPersistedSnapshot = null
+    }
+
+    override fun resolveAppName(packageName: String): String {
+        return dataSource.getAppName(packageName)
+    }
+
+    override suspend fun getTodaySummary(includeIcons: Boolean): DaySummary = withContext(Dispatchers.IO) {
         val today = LocalDate.now()
         val now = System.currentTimeMillis()
         val existingSummary = cachedTodaySummary
-        if (existingSummary != null && existingSummary.date == today && (now - cachedTodaySummaryFetchMs) < summaryCacheTtlMs) {
+        if (
+            existingSummary != null &&
+            existingSummary.date == today &&
+            (now - cachedTodaySummaryFetchMs) < summaryCacheTtlMs &&
+            (!includeIcons || cachedTodaySummaryHasIcons)
+        ) {
             return@withContext existingSummary
         }
 
         val startMs = startOfDayMillis(today)
-        val events = dataSource.getDailyEvents()
-        val metrics = SessionCalculator.calculateMetrics(
+        val events = dataSource.getDailyEventModels()
+        val metrics = SessionCalculator.calculateMetricsFromModels(
             eventsList = events,
             startTimeMs = startMs,
             isEligibleApp = { dataSource.isAppEligibleForStats(it) },
-            currentHour = LocalTime.now().hour
+            currentHour = LocalTime.now().hour,
+            isLiveDay = true
         )
 
         cachedTodayEvents = events
         cachedTodayMetrics = metrics
+        cachedTodayDate = today
         cachedTodayFetchMs = now
 
         val validEntries = metrics.appUsageMap.entries
@@ -84,12 +129,11 @@ class UsageRepositoryImpl @Inject constructor(
             .sortedByDescending { it.value }
 
         val totalTime = validEntries.sumOf { it.value }
-        // Only query PackageManager and decode icons for the top 25 apps!
         val topApps = validEntries.take(25).map { (packageName, totalTimeMs) ->
             AppUsageInfo(
                 packageName = packageName,
                 appName = dataSource.getAppName(packageName),
-                icon = dataSource.getAppIconBitmap(packageName),
+                icon = if (includeIcons) dataSource.getAppIconBitmap(packageName) else null,
                 totalTimeMs = totalTimeMs,
                 sessionCount = metrics.appSessionCountMap[packageName] ?: 0,
                 longestSessionMs = metrics.appLongestSessionMap[packageName] ?: 0L,
@@ -120,31 +164,56 @@ class UsageRepositoryImpl @Inject constructor(
             totalSessions = metrics.totalSessions
         )
 
-        // Save immediately for persistency and update short-TTL summary cache
-        saveDaySummary(summary)
+        if (dataSource.hasUsagePermission() && shouldPersistSnapshot(summary)) {
+            saveDaySummary(summary)
+            lastPersistedSnapshot = PersistedSnapshot(
+                date = summary.date,
+                totalScreenTimeMs = summary.totalScreenTimeMs,
+                totalUnlocks = summary.totalUnlocks,
+                totalSessions = summary.totalSessions,
+                topAppPackage = summary.topApps.firstOrNull()?.packageName
+            )
+        }
         cachedTodaySummary = summary
+        cachedTodaySummaryHasIcons = includeIcons
         cachedTodaySummaryFetchMs = System.currentTimeMillis()
 
         summary
     }
 
-    override suspend fun getAppUsageToday(): List<AppUsageInfo> = withContext(Dispatchers.IO) {
+    private fun shouldPersistSnapshot(summary: DaySummary): Boolean {
+        val prev = lastPersistedSnapshot ?: return true
+        if (prev.date != summary.date) return true
+        if (abs(summary.totalScreenTimeMs - prev.totalScreenTimeMs) >= PERSIST_TIME_DELTA_THRESHOLD_MS) return true
+        if (summary.totalUnlocks != prev.totalUnlocks) return true
+        if (summary.totalSessions != prev.totalSessions) return true
+        if (summary.topApps.firstOrNull()?.packageName != prev.topAppPackage) return true
+        return false
+    }
+
+    override suspend fun getAppUsageToday(includeIcons: Boolean): List<AppUsageInfo> = withContext(Dispatchers.IO) {
+        val today = LocalDate.now()
         val now = System.currentTimeMillis()
         val cachedMetrics = cachedTodayMetrics
-        val metrics = if (cachedMetrics != null && (now - cachedTodayFetchMs) < cacheTtlMs) {
-            cachedMetrics
+        val isCacheFresh = cachedMetrics != null &&
+            cachedTodayDate == today &&
+            (now - cachedTodayFetchMs) < cacheTtlMs
+
+        val metrics = if (isCacheFresh) {
+            cachedMetrics!!
         } else {
-            val today = LocalDate.now()
             val startMs = startOfDayMillis(today)
-            val events = dataSource.getDailyEvents()
-            SessionCalculator.calculateMetrics(
+            val events = dataSource.getDailyEventModels()
+            SessionCalculator.calculateMetricsFromModels(
                 eventsList = events,
                 startTimeMs = startMs,
                 isEligibleApp = { dataSource.isAppEligibleForStats(it) },
-                currentHour = LocalTime.now().hour
+                currentHour = LocalTime.now().hour,
+                isLiveDay = true
             ).also {
                 cachedTodayEvents = events
                 cachedTodayMetrics = it
+                cachedTodayDate = today
                 cachedTodayFetchMs = now
             }
         }
@@ -153,22 +222,40 @@ class UsageRepositoryImpl @Inject constructor(
             AppUsageInfo(
                 packageName = packageName,
                 appName = dataSource.getAppName(packageName),
-                icon = dataSource.getAppIconBitmap(packageName),
+                icon = if (includeIcons) dataSource.getAppIconBitmap(packageName) else null,
                 totalTimeMs = totalTimeMs,
                 sessionCount = metrics.appSessionCountMap[packageName] ?: 0,
                 longestSessionMs = metrics.appLongestSessionMap[packageName] ?: 0L,
                 category = dataSource.getAppCategory(packageName)
             )
         }.filter { it.totalTimeMs > 0 }
-         .sortedByDescending { it.totalTimeMs }
+            .sortedByDescending { it.totalTimeMs }
     }
 
-    override suspend fun getTopApps(limit: Int): List<AppUsageInfo> {
-        return getAppUsageToday().take(limit)
-    }
-
-    override suspend fun getSessions(packageName: String, date: LocalDate): List<Session> {
-        return emptyList()
+    override suspend fun getSessions(packageName: String, date: LocalDate): List<Session> = withContext(Dispatchers.IO) {
+        if (!dataSource.hasUsagePermission()) return@withContext emptyList()
+        val today = LocalDate.now()
+        val zoneId = ZoneId.systemDefault()
+        val startMs = startOfDayMillis(date, zoneId)
+        val endMs = if (date == today) System.currentTimeMillis() else endOfDayMillis(date, zoneId)
+        val queryStartMs = (startMs - SessionCalculator.MIDNIGHT_LOOKBACK_MS).coerceAtLeast(0L)
+        val events = if (date == today && cachedTodayDate == today && cachedTodayEvents != null &&
+            (System.currentTimeMillis() - cachedTodayFetchMs) < cacheTtlMs
+        ) {
+            cachedTodayEvents!!
+        } else {
+            dataSource.getEventModelsForRange(queryStartMs, endMs)
+        }
+        val appName = dataSource.getAppName(packageName)
+        SessionCalculator.extractAppSessionsFromModels(
+            eventsList = events,
+            targetPackage = packageName,
+            appName = appName,
+            startTimeMs = startMs,
+            endTimeMs = if (date == today) null else endMs,
+            evalCurrentTime = endMs,
+            isLiveDay = (date == today)
+        ).sortedByDescending { it.startTimeMs }
     }
 
     override suspend fun getDaySummary(date: LocalDate): DaySummary? = withContext(Dispatchers.IO) {
@@ -201,10 +288,32 @@ class UsageRepositoryImpl @Inject constructor(
         }.sortedBy { it.date }
     }
 
+    override suspend fun getExportableDays(limit: Int): List<DaySummary> = withContext(Dispatchers.IO) {
+        val safeLimit = limit.coerceIn(1, MAX_RETENTION_DAYS)
+        val entities = dailyUsageDao.getLastDays(safeLimit)
+        if (entities.isEmpty()) return@withContext emptyList()
+        val appsByDate = appDailyUsageDao.getByDates(entities.map { it.date }).groupBy { it.date }
+        entities.map { entity ->
+            val appEntities = appsByDate[entity.date].orEmpty().distinctBy { it.packageName }
+            val topApps = appEntities.map { it.toDomain(icon = null) }
+            entity.toDomain(topApps, dataSource.getAppName(entity.longestSessionApp))
+        }.sortedBy { it.date }
+    }
+
+    override suspend fun restoreDaySummaries(days: List<DaySummary>) = withContext(Dispatchers.IO) {
+        val cutoff = LocalDate.now().minusDays(MAX_RETENTION_DAYS.toLong())
+        for (summary in days) {
+            if (!summary.date.isBefore(cutoff)) {
+                saveDaySummary(summary)
+            }
+        }
+        invalidateCache()
+    }
+
     private suspend fun syncRealHistoricalDays() {
+        if (!dataSource.hasUsagePermission()) return
         val today = LocalDate.now()
         if (lastHistoricalSyncDate == today) return
-        lastHistoricalSyncDate = today
 
         // Purgar inmediatamente cualquier residuo artificial, duplicado y registros desactualizados
         dailyUsageDao.deleteArtificialRecords()
@@ -215,40 +324,40 @@ class UsageRepositoryImpl @Inject constructor(
         appDailyUsageDao.deleteOlderThan(cutoffDate)
 
         val zoneId = ZoneId.systemDefault()
-        // Android solo conserva eventos recientes: los días ya pasados sin registro se intentan
-        // recuperar; los que el sistema ya no tiene simplemente no se inventan.
-        for (i in 1 until MAX_RETENTION_DAYS) {
+        val existingDates = dailyUsageDao.getAllDates().toHashSet()
+        // Android conserva eventos detallados por ~7-10 días: acotamos la consulta de backfill a 10 días.
+        for (i in 1..MAX_USAGE_EVENTS_BACKFILL_DAYS) {
             val date = today.minusDays(i.toLong())
             val dateString = date.toString()
-
-            val existing = dailyUsageDao.getByDate(dateString)
-            if (existing != null) {
-                continue
-            }
+            if (dateString in existingDates) continue
 
             val startMs = startOfDayMillis(date, zoneId)
             val endMs = endOfDayMillis(date, zoneId)
+            val queryStartMs = (startMs - SessionCalculator.MIDNIGHT_LOOKBACK_MS).coerceAtLeast(0L)
 
-            val events = dataSource.getEventsForRange(startMs, endMs)
+            val events = dataSource.getEventModelsForRange(queryStartMs, endMs)
             if (events.isEmpty()) continue
 
             val summary = buildHistoricalDaySummary(date, events, startMs, endMs) ?: continue
             saveDaySummary(summary)
         }
+        lastHistoricalSyncDate = today
     }
 
     private fun buildHistoricalDaySummary(
         date: LocalDate,
-        events: List<android.app.usage.UsageEvents.Event>,
+        events: List<UsageEventModel>,
         startMs: Long,
         endMs: Long
     ): DaySummary? {
-        val metrics = SessionCalculator.calculateMetrics(
+        val metrics = SessionCalculator.calculateMetricsFromModels(
             eventsList = events,
             startTimeMs = startMs,
             isEligibleApp = { dataSource.isAppEligibleForStats(it) },
             evalCurrentTime = endMs,
-            currentHour = 23
+            currentHour = 23,
+            endTimeMs = endMs,
+            isLiveDay = false
         )
 
         val validEntries = metrics.appUsageMap.entries
@@ -275,8 +384,8 @@ class UsageRepositoryImpl @Inject constructor(
                 packageName = metrics.longestSessionAppPackage,
                 appName = longestSessionAppInfo?.appName ?: dataSource.getAppName(metrics.longestSessionAppPackage),
                 durationMs = metrics.longestSessionMs,
-                startTimeMs = 0L,
-                endTimeMs = metrics.longestSessionMs
+                startTimeMs = metrics.longestSessionStartTimeMs,
+                endTimeMs = metrics.longestSessionEndTimeMs
             )
         } else null
 
@@ -292,43 +401,61 @@ class UsageRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun getAppDetail(packageName: String): com.timelens.app.domain.model.AppDetailInfo = withContext(Dispatchers.IO) {
+    override suspend fun getAppDetail(packageName: String): AppDetailInfo = withContext(Dispatchers.IO) {
+        val today = LocalDate.now()
         val now = System.currentTimeMillis()
+        val startMs = startOfDayMillis(today)
         val cachedEvents = cachedTodayEvents
         val cachedMetrics = cachedTodayMetrics
-        val isCacheFresh = (now - cachedTodayFetchMs) < cacheTtlMs &&
+        val isCacheFresh = cachedTodayDate == today &&
+            (now - cachedTodayFetchMs) < cacheTtlMs &&
             dataSource.isAppEligibleForStats(packageName)
 
-        val events: List<android.app.usage.UsageEvents.Event>
-        val metrics: com.timelens.app.domain.util.MetricsResult
+        val events: List<UsageEventModel>
+        val metrics: MetricsResult
 
         if (isCacheFresh && cachedEvents != null && cachedMetrics != null) {
             events = cachedEvents
             metrics = cachedMetrics
         } else {
-            val today = LocalDate.now()
-            val startMs = startOfDayMillis(today)
-            events = dataSource.getDailyEvents()
-            metrics = SessionCalculator.calculateMetrics(
+            events = dataSource.getDailyEventModels()
+            metrics = SessionCalculator.calculateMetricsFromModels(
                 eventsList = events,
                 startTimeMs = startMs,
                 isEligibleApp = { pkg -> pkg == packageName || dataSource.isAppEligibleForStats(pkg) },
-                currentHour = LocalTime.now().hour
+                currentHour = LocalTime.now().hour,
+                isLiveDay = true
             )
         }
 
+        val appName = dataSource.getAppName(packageName)
         val totalTimeMs = metrics.appUsageMap[packageName] ?: 0L
         val sessionCount = metrics.appSessionCountMap[packageName] ?: 0
         val longestSessionMs = metrics.appLongestSessionMap[packageName] ?: 0L
         val avgSessionMs = if (sessionCount > 0) totalTimeMs / sessionCount else 0L
 
-        val hourlyUsage = SessionCalculator.calculateAppHourlyUsage(events, packageName)
+        val sessions = SessionCalculator.extractAppSessionsFromModels(
+            eventsList = events,
+            targetPackage = packageName,
+            appName = appName,
+            startTimeMs = startMs,
+            evalCurrentTime = now,
+            isLiveDay = true
+        ).sortedByDescending { it.startTimeMs }
 
-        val todayDateStr = LocalDate.now().toString()
+        val hourlyUsage = SessionCalculator.calculateAppHourlyUsageFromModels(
+            eventsList = events,
+            targetPackage = packageName,
+            evalCurrentTime = now,
+            startTimeMs = startMs,
+            isLiveDay = true
+        )
+
+        val todayDateStr = today.toString()
         val dbHistory = appDailyUsageDao.getAppHistory(packageName, 7)
             .filter { it.date != todayDateStr }
             .distinctBy { it.date }
-        
+
         val historyList = mutableListOf<Pair<String, Long>>()
         historyList.addAll(dbHistory.map { it.date to it.totalTimeMs })
         if (totalTimeMs > 0L) {
@@ -337,7 +464,11 @@ class UsageRepositoryImpl @Inject constructor(
         val weeklyHistory = historyList.sortedBy { it.first }
 
         val totalDailyScreenTimeMs = metrics.appUsageMap.values.sum()
-        val peakHour = hourlyUsage.maxByOrNull { it.value }?.key ?: 0
+        val peakHour = if (totalTimeMs > 0L) {
+            hourlyUsage.maxByOrNull { it.value }?.key ?: 0
+        } else {
+            0
+        }
         val weeklyAverageMs = if (weeklyHistory.isNotEmpty()) {
             weeklyHistory.map { it.second }.average().toLong()
         } else {
@@ -347,9 +478,9 @@ class UsageRepositoryImpl @Inject constructor(
             .filter { it.packageName == packageName && (it.eventType == 1 || it.eventType == 2) }
             .maxOfOrNull { it.timeStamp } ?: 0L
 
-        com.timelens.app.domain.model.AppDetailInfo(
+        AppDetailInfo(
             packageName = packageName,
-            appName = dataSource.getAppName(packageName),
+            appName = appName,
             icon = dataSource.getAppIconBitmap(packageName),
             category = dataSource.getAppCategory(packageName),
             totalTimeMs = totalTimeMs,
@@ -361,7 +492,8 @@ class UsageRepositoryImpl @Inject constructor(
             totalDailyScreenTimeMs = totalDailyScreenTimeMs,
             peakHour = peakHour,
             weeklyAverageMs = weeklyAverageMs,
-            lastUsedTimestampMs = lastUsedTimestampMs
+            lastUsedTimestampMs = lastUsedTimestampMs,
+            sessions = sessions
         )
     }
 

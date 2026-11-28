@@ -1,6 +1,7 @@
 package com.timelens.app.domain.util
 
 import android.app.usage.UsageEvents
+import com.timelens.app.domain.model.Session
 import java.util.Calendar
 
 data class UsageEventModel(
@@ -24,6 +25,10 @@ data class MetricsResult(
 )
 
 object SessionCalculator {
+
+    const val MAX_MERGEABLE_PAUSE_MS = 5_000L
+    const val MAX_SESSION_DURATION_MS = 12 * 60 * 60 * 1000L
+    const val MIDNIGHT_LOOKBACK_MS = 6 * 60 * 60 * 1000L
 
     private fun distributeSessionAcrossHours(
         startMs: Long,
@@ -55,13 +60,16 @@ object SessionCalculator {
         activeWindowEnd: Int = 21,
         currentHour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
     ): Int {
-        val maxHour = if (currentHour in activeWindowStart..activeWindowEnd) currentHour else activeWindowEnd
-        val validHours = (activeWindowStart..maxHour).toList()
-        if (validHours.isEmpty()) return activeWindowStart
+        val validHours = when {
+            currentHour < activeWindowStart -> (0..currentHour.coerceAtLeast(0)).toList()
+            currentHour in activeWindowStart..activeWindowEnd -> (activeWindowStart..currentHour).toList()
+            else -> (activeWindowStart..activeWindowEnd).toList()
+        }
+        if (validHours.isEmpty()) return currentHour.coerceIn(0, 23)
 
         return validHours.minByOrNull { hour ->
             hourUsageMap[hour] ?: 0L
-        } ?: activeWindowStart
+        } ?: validHours.first()
     }
 
     fun calculateMetrics(
@@ -69,7 +77,9 @@ object SessionCalculator {
         startTimeMs: Long,
         isEligibleApp: (String) -> Boolean = { true },
         evalCurrentTime: Long? = null,
-        currentHour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        currentHour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+        endTimeMs: Long? = null,
+        isLiveDay: Boolean = true
     ): MetricsResult {
         val models = eventsList.map {
             UsageEventModel(
@@ -78,7 +88,15 @@ object SessionCalculator {
                 timeStamp = it.timeStamp
             )
         }
-        return calculateMetricsFromModels(models, startTimeMs, isEligibleApp, evalCurrentTime, currentHour)
+        return calculateMetricsFromModels(
+            eventsList = models,
+            startTimeMs = startTimeMs,
+            isEligibleApp = isEligibleApp,
+            evalCurrentTime = evalCurrentTime,
+            currentHour = currentHour,
+            endTimeMs = endTimeMs,
+            isLiveDay = isLiveDay
+        )
     }
 
     fun calculateMetricsFromModels(
@@ -86,7 +104,9 @@ object SessionCalculator {
         startTimeMs: Long,
         isEligibleApp: (String) -> Boolean = { true },
         evalCurrentTime: Long? = null,
-        currentHour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        currentHour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+        endTimeMs: Long? = null,
+        isLiveDay: Boolean = true
     ): MetricsResult {
         var unlocks = 0
         var longestSessionMs = 0L
@@ -103,13 +123,14 @@ object SessionCalculator {
         var sessionStartTime: Long = 0L
         var pendingPauseTime: Long? = null
 
-        fun recordSession(app: String, rawStart: Long, endTime: Long) {
+        fun recordSession(app: String, rawStart: Long, rawEnd: Long) {
             val start = maxOf(rawStart, startTimeMs)
-            if (endTime <= start || !isEligibleApp(app)) return
-            val duration = endTime - start
+            val end = if (endTimeMs != null) minOf(rawEnd, endTimeMs) else rawEnd
+            if (end <= start || !isEligibleApp(app)) return
+            val duration = end - start
 
             // Ignore corrupted sessions longer than 12 hours
-            if (duration > 12 * 60 * 60 * 1000L) return
+            if (duration > MAX_SESSION_DURATION_MS) return
 
             appUsageMap[app] = (appUsageMap[app] ?: 0L) + duration
             appSessionCountMap[app] = (appSessionCountMap[app] ?: 0) + 1
@@ -119,10 +140,10 @@ object SessionCalculator {
                 longestSessionMs = duration
                 longestSessionAppPackage = app
                 longestSessionStartTimeMs = start
-                longestSessionEndTimeMs = endTime
+                longestSessionEndTimeMs = end
             }
 
-            distributeSessionAcrossHours(start, endTime, hourUsageMap, sharedCal)
+            distributeSessionAcrossHours(start, end, hourUsageMap, sharedCal)
         }
 
         fun closeCurrentSession(endTime: Long) {
@@ -140,7 +161,8 @@ object SessionCalculator {
             when (event.eventType) {
                 // Keyguard hidden / device unlocked
                 18 -> {
-                    if (event.timeStamp >= startTimeMs) {
+                    val withinUpperBound = endTimeMs == null || event.timeStamp <= endTimeMs
+                    if (event.timeStamp >= startTimeMs && withinUpperBound) {
                         unlocks++
                     }
                 }
@@ -149,8 +171,16 @@ object SessionCalculator {
                 1 -> {
                     val pkg = event.packageName
                     if (pkg == currentApp) {
-                        // Navigating within the same app - cancel pending pause
-                        pendingPauseTime = null
+                        val pauseTs = pendingPauseTime
+                        if (pauseTs != null && (event.timeStamp - pauseTs) > MAX_MERGEABLE_PAUSE_MS) {
+                            closeCurrentSession(pauseTs)
+                            currentApp = pkg
+                            sessionStartTime = event.timeStamp
+                            pendingPauseTime = null
+                        } else {
+                            // Brief pause within threshold - merge into same session
+                            pendingPauseTime = null
+                        }
                     } else {
                         // Transitioning to a different app
                         val effectiveEndTime = pendingPauseTime ?: event.timeStamp
@@ -169,25 +199,28 @@ object SessionCalculator {
                     }
                 }
 
-                // Screen turned off or device locked
-                16, 17 -> { // SCREEN_NON_INTERACTIVE, KEYGUARD_SHOWN
-                    val effectiveEndTime = pendingPauseTime ?: event.timeStamp
-                    closeCurrentSession(effectiveEndTime)
-                }
-
-                // Device shutdown
-                26 -> {
+                // Screen turned off, device locked, or shutdown
+                16, 17, 26 -> {
                     val effectiveEndTime = pendingPauseTime ?: event.timeStamp
                     closeCurrentSession(effectiveEndTime)
                 }
             }
         }
 
-        // Close any ongoing active session at the current time
+        // Close any trailing session
         if (currentApp != null) {
-            val currentTime = evalCurrentTime ?: System.currentTimeMillis()
-            val effectiveEndTime = pendingPauseTime ?: currentTime
-            closeCurrentSession(effectiveEndTime)
+            val pauseTs = pendingPauseTime
+            if (pauseTs != null) {
+                closeCurrentSession(pauseTs)
+            } else if (isLiveDay) {
+                val currentTime = evalCurrentTime ?: System.currentTimeMillis()
+                closeCurrentSession(currentTime)
+            } else {
+                // Orphaned session in a historical day without closing event: discard instead of inflating to 23:59:59
+                currentApp = null
+                sessionStartTime = 0L
+                pendingPauseTime = null
+            }
         }
 
         val peakHour = hourUsageMap.maxByOrNull { it.value }?.key ?: 0
@@ -226,22 +259,57 @@ object SessionCalculator {
     fun calculateAppHourlyUsageFromModels(
         eventsList: List<UsageEventModel>,
         targetPackage: String,
-        evalCurrentTime: Long? = null
+        evalCurrentTime: Long? = null,
+        startTimeMs: Long = 0L,
+        endTimeMs: Long? = null,
+        isLiveDay: Boolean = true
     ): Map<Int, Long> {
         val hourlyMap = (0..23).associateWith { 0L }.toMutableMap()
         val sharedCal = Calendar.getInstance()
+        val sessions = extractAppSessionsFromModels(
+            eventsList = eventsList,
+            targetPackage = targetPackage,
+            startTimeMs = startTimeMs,
+            endTimeMs = endTimeMs,
+            evalCurrentTime = evalCurrentTime,
+            isLiveDay = isLiveDay
+        )
+        for (session in sessions) {
+            distributeSessionAcrossHours(session.startTimeMs, session.endTimeMs, hourlyMap, sharedCal)
+        }
+        return hourlyMap
+    }
+
+    fun extractAppSessionsFromModels(
+        eventsList: List<UsageEventModel>,
+        targetPackage: String,
+        appName: String = "",
+        startTimeMs: Long = 0L,
+        endTimeMs: Long? = null,
+        evalCurrentTime: Long? = null,
+        isLiveDay: Boolean = true
+    ): List<Session> {
+        val sessions = mutableListOf<Session>()
         var currentApp: String? = null
         var sessionStartTime: Long = 0L
         var pendingPauseTime: Long? = null
 
-        fun recordSession(start: Long, duration: Long) {
-            if (duration <= 0 || duration > 12 * 60 * 60 * 1000L) return
-            distributeSessionAcrossHours(start, start + duration, hourlyMap, sharedCal)
-        }
-
-        fun closeSession(endTime: Long) {
-            if (currentApp == targetPackage && endTime > sessionStartTime) {
-                recordSession(sessionStartTime, endTime - sessionStartTime)
+        fun closeSession(rawEndTime: Long) {
+            if (currentApp == targetPackage) {
+                val start = maxOf(sessionStartTime, startTimeMs)
+                val end = if (endTimeMs != null) minOf(rawEndTime, endTimeMs) else rawEndTime
+                val duration = end - start
+                if (duration in 1L..MAX_SESSION_DURATION_MS) {
+                    sessions.add(
+                        Session(
+                            packageName = targetPackage,
+                            appName = appName,
+                            startTimeMs = start,
+                            endTimeMs = end,
+                            durationMs = duration
+                        )
+                    )
+                }
             }
             currentApp = null
             sessionStartTime = 0L
@@ -251,13 +319,22 @@ object SessionCalculator {
         for (event in eventsList) {
             when (event.eventType) {
                 1 -> { // Resumed
-                    if (event.packageName == currentApp) {
-                        pendingPauseTime = null
+                    val pkg = event.packageName
+                    if (pkg == currentApp) {
+                        val pauseTs = pendingPauseTime
+                        if (pauseTs != null && (event.timeStamp - pauseTs) > MAX_MERGEABLE_PAUSE_MS) {
+                            closeSession(pauseTs)
+                            currentApp = pkg
+                            sessionStartTime = event.timeStamp
+                            pendingPauseTime = null
+                        } else {
+                            pendingPauseTime = null
+                        }
                     } else {
                         val effectiveEndTime = pendingPauseTime ?: event.timeStamp
                         closeSession(effectiveEndTime)
 
-                        currentApp = event.packageName
+                        currentApp = pkg
                         sessionStartTime = event.timeStamp
                         pendingPauseTime = null
                     }
@@ -275,11 +352,15 @@ object SessionCalculator {
         }
 
         if (currentApp == targetPackage) {
-            val currentTime = evalCurrentTime ?: System.currentTimeMillis()
-            val effectiveEndTime = pendingPauseTime ?: currentTime
-            closeSession(effectiveEndTime)
+            val pauseTs = pendingPauseTime
+            if (pauseTs != null) {
+                closeSession(pauseTs)
+            } else if (isLiveDay) {
+                val currentTime = evalCurrentTime ?: System.currentTimeMillis()
+                closeSession(currentTime)
+            }
         }
 
-        return hourlyMap
+        return sessions
     }
 }

@@ -14,7 +14,8 @@ class GetWellnessReportUseCase @Inject constructor() {
         yesterday: DaySummary?,
         goalHours: Int,
         isNightReview: Boolean = false,
-        dayElapsedFraction: Float = 1f
+        dayElapsedFraction: Float = 1f,
+        summaryTimeLabel: String = "22:00"
     ): WellnessReport {
         val insights = mutableListOf<WellnessInsight>()
         val goalMs = goalHours * 3600000L
@@ -263,7 +264,7 @@ class GetWellnessReportUseCase @Inject constructor() {
                 0, // Prioridad en revisión nocturna
                 WellnessInsight(
                     id = "night_closing_review",
-                    title = "Revisión Nocturna de Cierre (22:00 hs)",
+                    title = "Revisión Nocturna de Cierre ($summaryTimeLabel hs)",
                     message = "Completaste el día con $formattedScreen de pantalla (límite máx: ${goalHours}h) y ${summary.totalUnlocks} desbloqueos.",
                     actionTip = nightAction,
                     level = if (isExceeded) InsightLevel.CRITICAL else InsightLevel.EXCELLENT,
@@ -271,7 +272,7 @@ class GetWellnessReportUseCase @Inject constructor() {
                 )
             )
         } else {
-            if (summary.peakHour in 21..23 || summary.peakHour in 0..4) {
+            if (summary.totalScreenTimeMs > 0L && (summary.peakHour in 21..23 || summary.peakHour in 0..4)) {
                 val hourFormatted = String.format(Locale.getDefault(), "%02d:00", summary.peakHour)
                 insights.add(
                     WellnessInsight(
@@ -332,7 +333,7 @@ class GetWellnessReportUseCase @Inject constructor() {
         if (summary.totalUnlocks > 65) score -= 20
         else if (summary.totalUnlocks > 40) score -= 10
         if (longest != null && longest.durationMs >= 45 * 60 * 1000L) score -= 20
-        if (summary.peakHour in 21..23 || summary.peakHour in 0..4) score -= 15
+        if (summary.totalScreenTimeMs > 0L && (summary.peakHour in 21..23 || summary.peakHour in 0..4)) score -= 15
         score = score.coerceIn(15, 100)
 
         val overallStatus = when {

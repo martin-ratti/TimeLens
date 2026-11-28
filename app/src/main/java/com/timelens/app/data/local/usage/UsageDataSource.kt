@@ -6,21 +6,24 @@ import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.Drawable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
+import com.timelens.app.data.local.prefs.UserPreferencesManager
 import com.timelens.app.domain.model.AppCategory
+import com.timelens.app.domain.util.SessionCalculator
 import com.timelens.app.domain.util.UsageEventModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.util.Calendar
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 class UsageDataSource @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val prefsManager: UserPreferencesManager
 ) {
     private val usageStatsManager: UsageStatsManager =
         context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
@@ -28,7 +31,6 @@ class UsageDataSource @Inject constructor(
     private val packageManager: PackageManager = context.packageManager
 
     private val appNameCache = ConcurrentHashMap<String, String>()
-    private val appIconCache = ConcurrentHashMap<String, Drawable?>()
     private val categoryCache = ConcurrentHashMap<String, AppCategory>()
     private val eligibilityCache = ConcurrentHashMap<String, Boolean>()
 
@@ -66,8 +68,8 @@ class UsageDataSource @Inject constructor(
     }
 
     fun getDailyUsageStats(): List<UsageStats> {
-        val startMs = java.time.LocalDate.now()
-            .atStartOfDay(java.time.ZoneId.systemDefault())
+        val startMs = LocalDate.now()
+            .atStartOfDay(ZoneId.systemDefault())
             .toInstant()
             .toEpochMilli()
 
@@ -82,35 +84,13 @@ class UsageDataSource @Inject constructor(
         return type == 1 || type == 2 || type == 16 || type == 17 || type == 18 || type == 26
     }
 
-    fun getDailyEvents(): List<UsageEvents.Event> {
-        val startMs = java.time.LocalDate.now()
-            .atStartOfDay(java.time.ZoneId.systemDefault())
+    fun getDailyEventModels(lookbackMs: Long = SessionCalculator.MIDNIGHT_LOOKBACK_MS): List<UsageEventModel> {
+        val startOfDayMs = LocalDate.now()
+            .atStartOfDay(ZoneId.systemDefault())
             .toInstant()
             .toEpochMilli()
-        return getEventsForRange(startMs, System.currentTimeMillis())
-    }
-
-    fun getEventsForRange(startTime: Long, endTime: Long): List<UsageEvents.Event> {
-        val events = usageStatsManager.queryEvents(startTime, endTime) ?: return emptyList()
-        val eventList = mutableListOf<UsageEvents.Event>()
-        while (events.hasNextEvent()) {
-            val event = UsageEvents.Event()
-            events.getNextEvent(event)
-            if (isRelevantEventType(event.eventType)) {
-                eventList.add(event)
-            }
-        }
-        return eventList
-    }
-
-    fun getDailyEventModels(): List<UsageEventModel> {
-        val calendar = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        return getEventModelsForRange(calendar.timeInMillis, System.currentTimeMillis())
+        val queryStartMs = (startOfDayMs - lookbackMs).coerceAtLeast(0L)
+        return getEventModelsForRange(queryStartMs, System.currentTimeMillis())
     }
 
     fun getEventModelsForRange(startTime: Long, endTime: Long): List<UsageEventModel> {
@@ -169,7 +149,7 @@ class UsageDataSource @Inject constructor(
     private val appIconBitmapCache = ConcurrentHashMap<String, ImageBitmap>()
     private val missingIconPackages = ConcurrentHashMap.newKeySet<String>()
 
-    fun getAppIcon(packageName: String): Drawable? {
+    fun getAppIcon(packageName: String): android.graphics.drawable.Drawable? {
         return try {
             packageManager.getApplicationIcon(packageName)
         } catch (e: Exception) {
@@ -201,9 +181,15 @@ class UsageDataSource @Inject constructor(
     }
 
     fun isAppEligibleForStats(packageName: String): Boolean {
+        if (packageName == context.packageName) return false
+        if (prefsManager.isPackageIgnored(packageName)) return false
+
         val launchable = getLaunchablePackages()
         return eligibilityCache.computeIfAbsent(packageName) { pkg ->
             val lowerPkg = pkg.lowercase()
+            if (isBlacklistedSystemPackage(lowerPkg)) {
+                return@computeIfAbsent false
+            }
             if (lowerPkg.contains("youtube") ||
                 lowerPkg.contains("whatsapp") ||
                 lowerPkg.contains("instagram") ||
@@ -211,23 +197,30 @@ class UsageDataSource @Inject constructor(
                 lowerPkg.contains("spotify") ||
                 lowerPkg.contains("twitter") ||
                 lowerPkg.contains("tiktok") ||
-                lowerPkg.contains("chrome")) {
+                lowerPkg.contains("chrome")
+            ) {
                 return@computeIfAbsent true
-            }
-            if (lowerPkg.contains("systemui") ||
-                lowerPkg.contains("launcher") ||
-                lowerPkg.contains("digitalwellbeing") ||
-                lowerPkg.contains("overlay") ||
-                lowerPkg.contains("wallpaper") ||
-                lowerPkg.contains("settings") ||
-                lowerPkg == "android") {
-                return@computeIfAbsent false
             }
             launchable.contains(pkg)
         }
     }
 
+    private fun isBlacklistedSystemPackage(lowerPkg: String): Boolean {
+        return lowerPkg == "android" ||
+            lowerPkg == "com.android.settings" ||
+            lowerPkg.startsWith("com.android.settings.") ||
+            lowerPkg == "com.google.android.settings" ||
+            lowerPkg == "com.samsung.android.settings" ||
+            lowerPkg == "com.miui.settings" ||
+            lowerPkg.contains("systemui") ||
+            lowerPkg.contains("launcher") ||
+            lowerPkg.contains("digitalwellbeing") ||
+            lowerPkg.contains("overlay") ||
+            lowerPkg.contains("wallpaper")
+    }
+
     fun getAppCategory(packageName: String): AppCategory {
+        prefsManager.getCustomCategory(packageName)?.let { return it }
         return categoryCache.computeIfAbsent(packageName) {
             try {
                 val appInfo = packageManager.getApplicationInfo(packageName, 0)

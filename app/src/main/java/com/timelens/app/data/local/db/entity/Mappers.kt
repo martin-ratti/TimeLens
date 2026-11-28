@@ -1,5 +1,6 @@
 package com.timelens.app.data.local.db.entity
 
+import androidx.compose.ui.graphics.ImageBitmap
 import com.timelens.app.domain.model.AppUsageInfo
 import com.timelens.app.domain.model.DaySummary
 import com.timelens.app.domain.model.Session
@@ -26,7 +27,7 @@ fun DailyUsageEntity.toDomain(topApps: List<AppUsageInfo>, appName: String): Day
     )
 }
 
-fun AppDailyUsageEntity.toDomain(icon: Any?): AppUsageInfo {
+fun AppDailyUsageEntity.toDomain(icon: ImageBitmap?): AppUsageInfo {
     return AppUsageInfo(
         packageName = this.packageName,
         appName = this.appName,

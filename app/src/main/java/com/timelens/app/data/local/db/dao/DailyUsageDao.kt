@@ -40,6 +40,12 @@ interface DailyUsageDao {
     @Query("SELECT * FROM daily_usage ORDER BY date DESC LIMIT :limit")
     suspend fun getLastDays(limit: Int = 7): List<DailyUsageEntity>
 
+    @Query("SELECT * FROM daily_usage ORDER BY date DESC")
+    suspend fun getAllDays(): List<DailyUsageEntity>
+
+    @Query("SELECT date FROM daily_usage")
+    suspend fun getAllDates(): List<String>
+
     @Query("SELECT * FROM daily_usage ORDER BY date DESC LIMIT 7")
     fun observeWeeklyTrend(): Flow<List<DailyUsageEntity>>
 

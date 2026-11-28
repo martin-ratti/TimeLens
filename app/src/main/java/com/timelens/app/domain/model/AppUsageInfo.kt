@@ -1,12 +1,13 @@
 package com.timelens.app.domain.model
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.ImageBitmap
 
 @Immutable
 data class AppUsageInfo(
     val packageName: String,
     val appName: String,
-    val icon: Any? = null,
+    val icon: ImageBitmap? = null,
     val totalTimeMs: Long,
     val sessionCount: Int,
     val longestSessionMs: Long,
@@ -28,7 +29,7 @@ enum class AppCategory(val displayName: String) {
 data class AppDetailInfo(
     val packageName: String,
     val appName: String,
-    val icon: Any? = null,
+    val icon: ImageBitmap? = null,
     val category: AppCategory = AppCategory.OTHER,
     val totalTimeMs: Long = 0L,
     val sessionCount: Int = 0,
@@ -39,5 +40,6 @@ data class AppDetailInfo(
     val totalDailyScreenTimeMs: Long = 0L,
     val peakHour: Int = 0,
     val weeklyAverageMs: Long = 0L,
-    val lastUsedTimestampMs: Long = 0L
+    val lastUsedTimestampMs: Long = 0L,
+    val sessions: List<Session> = emptyList()
 )
