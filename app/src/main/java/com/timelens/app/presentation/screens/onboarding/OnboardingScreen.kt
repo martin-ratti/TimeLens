@@ -1,9 +1,5 @@
 package com.timelens.app.presentation.screens.onboarding
 
-import android.app.AppOpsManager
-import android.content.Context
-import android.os.Build
-import android.os.Process
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -29,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.timelens.app.data.local.prefs.UserPreferencesManager
+import com.timelens.app.data.local.usage.UsageDataSource
 import com.timelens.app.presentation.theme.*
 
 @Composable
@@ -41,8 +39,11 @@ fun OnboardingScreen(
     val context = LocalContext.current
     var showMissingPermissionHint by rememberSaveable { mutableStateOf(false) }
 
+    val fallbackPermissionChecker = remember(context) {
+        { UsageDataSource(context.applicationContext, UserPreferencesManager(context.applicationContext)).hasUsagePermission() }
+    }
     val isPermissionGranted: () -> Boolean = {
-        checkPermissionOverride?.invoke() ?: hasUsageStatsPermission(context)
+        checkPermissionOverride?.invoke() ?: fallbackPermissionChecker()
     }
 
     // Bloquea el botón "Atrás" para que el usuario no quede atrapado fuera del flujo
@@ -291,32 +292,14 @@ private fun ValuePropCard(
     }
 }
 
-private fun hasUsageStatsPermission(context: Context): Boolean {
-    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
-    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        appOps.unsafeCheckOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS,
-            Process.myUid(),
-            context.packageName
-        )
-    } else {
-        @Suppress("DEPRECATION")
-        appOps.checkOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS,
-            Process.myUid(),
-            context.packageName
-        )
-    }
-    return mode == AppOpsManager.MODE_ALLOWED
-}
-
 @Preview
 @Composable
 fun OnboardingScreenPreview() {
     TimeLensTheme {
         OnboardingScreen(
             onOpenSettings = {},
-            onPermissionGranted = {}
+            onPermissionGranted = {},
+            checkPermissionOverride = { false }
         )
     }
 }

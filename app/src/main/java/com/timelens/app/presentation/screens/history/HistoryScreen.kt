@@ -30,11 +30,17 @@ import androidx.compose.material.icons.automirrored.outlined.TrendingUp
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.EmojiEvents
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.LocalFireDepartment
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Warning
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.timelens.app.domain.usecase.HistoryInsights
+import com.timelens.app.presentation.theme.NeonRed
+import java.util.Locale
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +98,12 @@ fun HistoryScreen(
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val rangeDays by viewModel.rangeDays.collectAsStateWithLifecycle()
     val haptic = LocalHapticFeedback.current
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (uiState is HistoryUiState.Success) {
+            viewModel.refresh(showIndicator = false)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -197,6 +209,7 @@ fun HistoryScreen(
                         } else {
                             HistoryContent(
                                 weeklyData = data,
+                                insights = state.insights,
                                 selectedRangeDays = rangeDays,
                                 onRangeSelected = viewModel::setRange
                             )
@@ -211,6 +224,7 @@ fun HistoryScreen(
 @Composable
 fun HistoryContent(
     weeklyData: List<DaySummary>,
+    insights: HistoryInsights = HistoryInsights(),
     selectedRangeDays: Int = 7,
     onRangeSelected: (Int) -> Unit = {}
 ) {
@@ -378,6 +392,50 @@ fun HistoryContent(
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
+
+        // Rachas de bienestar y comparativa semana vs semana
+        item(key = "streaks_and_week_comparison") {
+            val comp = insights.weekComparison
+            val compValue = when {
+                comp == null -> "Sin datos"
+                comp.deltaPercent > 0 -> "+${comp.deltaPercent}%"
+                comp.deltaPercent < 0 -> "${comp.deltaPercent}%"
+                else -> "0%"
+            }
+            val compSubtitle = if (comp != null) {
+                "${TimeFormatter.formatMillisToShort(comp.currentWeekAvgMs)} vs ${TimeFormatter.formatMillisToShort(comp.previousWeekAvgMs)}/día"
+            } else {
+                "Requiere 2 semanas"
+            }
+            val compColor = when {
+                comp == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                comp.deltaPercent < 0 -> NeonGreen
+                comp.deltaPercent > 10 -> NeonRed
+                else -> NeonBlue
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                StatCard(
+                    icon = Icons.Outlined.LocalFireDepartment,
+                    title = "Racha bajo límite",
+                    value = "${insights.currentStreakDays}d",
+                    subtitle = "Mejor racha: ${insights.bestStreakDays}d",
+                    accentColor = if (insights.currentStreakDays > 0) NeonGreen else NeonOrange,
+                    modifier = Modifier.weight(1f)
+                )
+                StatCard(
+                    icon = Icons.AutoMirrored.Outlined.TrendingUp,
+                    title = "Sem. vs Sem. ant.",
+                    value = compValue,
+                    subtitle = compSubtitle,
+                    accentColor = compColor,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 
@@ -552,7 +610,11 @@ fun HistoryContent(
                                             modifier = Modifier.size(16.dp)
                                         )
                                         Text(
-                                            text = "Pico: ${String.format(java.util.Locale.getDefault(), "%02d:00", day.peakHour)} hs",
+                                            text = if (day.totalScreenTimeMs > 0L) {
+                                                "Pico: ${String.format(Locale.getDefault(), "%02d:00", day.peakHour)} hs"
+                                            } else {
+                                                "Pico: --:--"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = NeonBlue,
                                             fontWeight = FontWeight.Bold

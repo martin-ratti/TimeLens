@@ -55,8 +55,8 @@ fun DailyDebriefBottomSheet(
         else -> Icons.Outlined.ErrorOutline
     }
 
-    val dateFormatted = remember {
-        java.time.LocalDate.now().format(
+    val dateFormatted = remember(summary.date) {
+        summary.date.format(
             DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", Locale("es", "ES"))
         ).replaceFirstChar { it.uppercase() }
     }

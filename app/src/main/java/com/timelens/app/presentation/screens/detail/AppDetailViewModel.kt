@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.timelens.app.data.local.prefs.UserPreferencesManager
+import com.timelens.app.domain.model.AppCategory
 import com.timelens.app.domain.model.AppDetailInfo
 import com.timelens.app.domain.repository.UsageRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -43,6 +44,22 @@ class AppDetailViewModel @Inject constructor(
         initialValue = if (packageName.isNotEmpty()) prefsManager.getAppLimit(packageName) else null
     )
 
+    val customCategory: StateFlow<AppCategory?> = prefsManager.customCategories.map {
+        it[packageName]
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = if (packageName.isNotEmpty()) prefsManager.getCustomCategory(packageName) else null
+    )
+
+    val isIgnored: StateFlow<Boolean> = prefsManager.ignoredPackages.map {
+        packageName in it
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = if (packageName.isNotEmpty()) prefsManager.isPackageIgnored(packageName) else false
+    )
+
     init {
         loadAppDetail()
     }
@@ -71,5 +88,29 @@ class AppDetailViewModel @Inject constructor(
 
     fun removeAppLimit() {
         prefsManager.removeAppLimit(packageName)
+    }
+
+    fun setCustomCategory(category: AppCategory) {
+        if (packageName.isBlank()) return
+        prefsManager.setCustomCategory(packageName, category)
+        repository.invalidateCache()
+        loadAppDetail()
+    }
+
+    fun resetCustomCategory() {
+        if (packageName.isBlank()) return
+        prefsManager.removeCustomCategory(packageName)
+        repository.invalidateCache()
+        loadAppDetail()
+    }
+
+    fun toggleIgnored(ignored: Boolean) {
+        if (packageName.isBlank()) return
+        if (ignored) {
+            prefsManager.addIgnoredPackage(packageName)
+        } else {
+            prefsManager.removeIgnoredPackage(packageName)
+        }
+        repository.invalidateCache()
     }
 }

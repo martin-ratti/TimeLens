@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,7 +33,8 @@ private val ProgressShape = RoundedCornerShape(3.dp)
 
 @Composable
 fun AppUsageCard(
-    icon: Any?,
+    iconBitmap: ImageBitmap? = null,
+    fallbackIcon: ImageVector = Icons.Outlined.Apps,
     appName: String,
     usageTime: String,
     progress: Float,
@@ -42,6 +43,8 @@ fun AppUsageCard(
     category: AppCategory? = null,
     rank: Int? = null,
     longestSessionText: String? = null,
+    limitMinutes: Int? = null,
+    usedTimeMs: Long = 0L,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -50,6 +53,15 @@ fun AppUsageCard(
     val outlineVariant = MaterialTheme.colorScheme.outlineVariant
     val borderColor = remember(isTopThree, accentColor, outlineVariant) {
         if (isTopThree) accentColor.copy(alpha = 0.28f) else outlineVariant.copy(alpha = 0.6f)
+    }
+
+    val usedMinutes = (usedTimeMs / 60_000L).toInt()
+    val hasLimit = limitMinutes != null && limitMinutes > 0
+    val limitRatio = if (hasLimit) (usedMinutes.toFloat() / limitMinutes!!) else 0f
+    val limitColor = when {
+        limitRatio >= 1f -> NeonRed
+        limitRatio >= 0.8f -> NeonOrange
+        else -> NeonCyan
     }
 
     Card(
@@ -78,30 +90,19 @@ fun AppUsageCard(
                             .border(1.dp, accentColor.copy(alpha = 0.25f), IconBoxShape),
                         contentAlignment = Alignment.Center
                     ) {
-                        when (icon) {
-                            is ImageBitmap -> {
-                                Image(
-                                    bitmap = icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                            is ImageVector -> {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = accentColor,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                            else -> {
-                                Icon(
-                                    imageVector = Icons.Outlined.CameraAlt,
-                                    contentDescription = null,
-                                    tint = accentColor,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
+                        if (iconBitmap != null) {
+                            Image(
+                                bitmap = iconBitmap,
+                                contentDescription = null,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = fallbackIcon,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(24.dp)
+                            )
                         }
                     }
 
@@ -131,14 +132,36 @@ fun AppUsageCard(
                 Spacer(modifier = Modifier.width(14.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = appName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = appName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (hasLimit) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = limitColor.copy(alpha = 0.14f),
+                                border = BorderStroke(0.8.dp, limitColor.copy(alpha = 0.4f))
+                            ) {
+                                Text(
+                                    text = if (limitRatio >= 1f) "Tope ${limitMinutes}m" else "${usedMinutes}/${limitMinutes}m",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = limitColor,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -220,18 +243,20 @@ fun AppUsageCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            val barColor = if (hasLimit && limitRatio >= 0.8f) limitColor else accentColor
+            val barFill = if (hasLimit) limitRatio.coerceIn(0f, 1f) else clampedProgress
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
-                    .background(accentColor.copy(alpha = 0.12f), ProgressShape)
+                    .background(barColor.copy(alpha = 0.12f), ProgressShape)
             ) {
-                if (clampedProgress > 0f) {
+                if (barFill > 0f) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(clampedProgress)
+                            .fillMaxWidth(barFill)
                             .fillMaxHeight()
-                            .background(accentColor, ProgressShape)
+                            .background(barColor, ProgressShape)
                     )
                 }
             }
@@ -244,14 +269,15 @@ fun AppUsageCard(
 fun AppUsageCardPreview() {
     TimeLensTheme(darkTheme = true) {
         AppUsageCard(
-            icon = Icons.Outlined.CameraAlt,
             appName = "Instagram",
             usageTime = "1h 45m",
             progress = 0.8f,
             accentColor = NeonPurple,
             sessionCount = 23,
             rank = 1,
-            longestSessionText = "32m"
+            longestSessionText = "32m",
+            limitMinutes = 60,
+            usedTimeMs = 105 * 60_000L
         )
     }
 }

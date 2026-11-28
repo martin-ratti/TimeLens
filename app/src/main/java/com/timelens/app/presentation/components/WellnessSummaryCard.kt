@@ -31,6 +31,7 @@ import com.timelens.app.presentation.theme.*
 @Composable
 fun WellnessSummaryCard(
     report: WellnessReport,
+    isNightHour: Boolean = false,
     modifier: Modifier = Modifier,
     onViewFullSummary: (() -> Unit)? = null
 ) {
@@ -255,11 +256,6 @@ fun WellnessSummaryCard(
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                    }
-
-                    val isNightHour = remember {
-                        val h = java.time.LocalTime.now().hour
-                        h >= 21 || h < 5
                     }
 
                     TextButton(

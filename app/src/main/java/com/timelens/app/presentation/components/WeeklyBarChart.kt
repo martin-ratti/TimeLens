@@ -2,10 +2,8 @@ package com.timelens.app.presentation.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -20,8 +18,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.timelens.app.presentation.theme.NeonBlue
 import com.timelens.app.presentation.theme.NeonPurple
@@ -47,7 +47,7 @@ fun WeeklyBarChart(
     val haptic = LocalHapticFeedback.current
 
     val dense = days.size > 7
-    val barWidth = when {
+    val barWidthDp = when {
         days.size > 14 -> 6.dp
         dense -> 14.dp
         else -> 26.dp
@@ -95,33 +95,15 @@ fun WeeklyBarChart(
             Brush.verticalGradient(listOf(blueColor, barColor))
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(200.dp)
-                .padding(top = 10.dp, bottom = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.Bottom
-        ) {
-            for (i in days.indices) {
-                val ms = valuesMs[i]
-                val fraction = (ms.toFloat() / maxMs).coerceIn(0f, 1f)
-                val isSelected = selectedIndex == i
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Bottom,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            selectedIndex = if (selectedIndex == i) null else i
-                        }
-                ) {
+        if (!dense) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                for (i in days.indices) {
+                    val ms = valuesMs[i]
                     val hours = ms / (1000 * 60 * 60)
                     val mins = (ms / (1000 * 60)) % 60
                     val topLabel = when {
@@ -130,50 +112,77 @@ fun WeeklyBarChart(
                         ms > 0 -> "${mins}m"
                         else -> ""
                     }
-                    if (!dense && topLabel.isNotEmpty()) {
-                        Text(
-                            text = topLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSelected) NeonBlue else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(bottom = 6.dp)
-                        )
+                    val isSelected = selectedIndex == i
+                    Text(
+                        text = topLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSelected) NeonBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // Un único Canvas para todas las barras (evita hasta 30 nodos Canvas en vista de 30 días)
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (dense) 170.dp else 156.dp)
+                .padding(top = 6.dp, bottom = 6.dp)
+                .pointerInput(days.size) {
+                    detectTapGestures { offset ->
+                        val slotWidth = size.width / days.size.toFloat()
+                        val tapped = (offset.x / slotWidth).toInt().coerceIn(0, days.lastIndex)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        selectedIndex = if (selectedIndex == tapped) null else tapped
                     }
+                }
+        ) {
+            val canvasHeight = size.height
+            val slotWidth = size.width / days.size.toFloat()
+            val barW = minOf(barWidthDp.toPx(), slotWidth * 0.75f)
+            val radius = if (dense) 8f else 14f
 
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .width(barWidth),
-                        contentAlignment = Alignment.BottomCenter
-                    ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val canvasHeight = size.height
-                            val canvasWidth = size.width
-                            val radius = if (dense) 8f else 14f
+            for (i in days.indices) {
+                val ms = valuesMs[i]
+                val fraction = (ms.toFloat() / maxMs).coerceIn(0f, 1f)
+                val isSelected = selectedIndex == i
+                val barX = (i * slotWidth) + (slotWidth - barW) / 2f
 
-                            drawRoundRect(
-                                color = trackColor,
-                                topLeft = Offset.Zero,
-                                size = Size(canvasWidth, canvasHeight),
-                                cornerRadius = CornerRadius(radius, radius)
-                            )
+                drawRoundRect(
+                    color = trackColor,
+                    topLeft = Offset(barX, 0f),
+                    size = Size(barW, canvasHeight),
+                    cornerRadius = CornerRadius(radius, radius)
+                )
 
-                            val barHeight = (canvasHeight * fraction).coerceAtLeast(if (ms > 0) 8f else 0f)
-                            if (barHeight > 0f) {
-                                drawRoundRect(
-                                    brush = if (isSelected) selectedBrush else normalBrush,
-                                    topLeft = Offset(0f, canvasHeight - barHeight),
-                                    size = Size(canvasWidth, barHeight),
-                                    cornerRadius = CornerRadius(radius, radius)
-                                )
-                            }
-                        }
-                    }
+                val barHeight = (canvasHeight * fraction).coerceAtLeast(if (ms > 0L) 8f else 0f)
+                if (barHeight > 0f) {
+                    drawRoundRect(
+                        brush = if (isSelected) selectedBrush else normalBrush,
+                        topLeft = Offset(barX, canvasHeight - barHeight),
+                        size = Size(barW, barHeight),
+                        cornerRadius = CornerRadius(radius, radius)
+                    )
+                }
+            }
+        }
 
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    val labelText = xLabels?.getOrNull(i) ?: days[i].take(3)
-                    val showLabel = !dense || isSelected || i % labelStep == 0
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            for (i in days.indices) {
+                val isSelected = selectedIndex == i
+                val labelText = xLabels?.getOrNull(i) ?: days[i].take(3)
+                val showLabel = !dense || isSelected || i % labelStep == 0
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
                         text = if (showLabel) labelText else "",
                         style = if (dense) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,

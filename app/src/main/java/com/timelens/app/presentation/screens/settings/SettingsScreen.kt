@@ -1,21 +1,19 @@
 package com.timelens.app.presentation.screens.settings
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,18 +21,25 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import com.timelens.app.BuildConfig
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.timelens.app.BuildConfig
 import com.timelens.app.presentation.theme.*
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.LocalTime
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,22 +50,55 @@ fun SettingsScreen(
 ) {
     val dailyGoal by viewModel.dailyGoalHours.collectAsStateWithLifecycle()
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
-    val darkThemeEnabled by viewModel.darkThemeEnabled.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val summaryHour by viewModel.summaryHour.collectAsStateWithLifecycle()
+    val summaryMinute by viewModel.summaryMinute.collectAsStateWithLifecycle()
+    val quietHoursEnabled by viewModel.quietHoursEnabled.collectAsStateWithLifecycle()
+    val quietStartHour by viewModel.quietStartHour.collectAsStateWithLifecycle()
+    val quietEndHour by viewModel.quietEndHour.collectAsStateWithLifecycle()
+    val appLimits by viewModel.appLimits.collectAsStateWithLifecycle()
+    val ignoredPackages by viewModel.ignoredPackages.collectAsStateWithLifecycle()
+    val todayApps by viewModel.todayApps.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
 
     var showGoalDialog by rememberSaveable { mutableStateOf(false) }
     var showAboutDialog by rememberSaveable { mutableStateOf(false) }
+    var showSummaryTimeDialog by rememberSaveable { mutableStateOf(false) }
+    var showQuietHoursDialog by rememberSaveable { mutableStateOf(false) }
+    var showLimitsDialog by rememberSaveable { mutableStateOf(false) }
+    var showIgnoredDialog by rememberSaveable { mutableStateOf(false) }
 
-    var hasPermission by remember {
-        mutableStateOf(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
+    var resumeTick by remember { mutableIntStateOf(0) }
+    var denialCount by rememberSaveable { mutableIntStateOf(0) }
+
+    val checkNotificationPermission: () -> Boolean = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    var hasPermission by remember { mutableStateOf(checkNotificationPermission()) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumeTick++
+        hasPermission = checkNotificationPermission()
+    }
+
+    val openSystemNotificationSettings: () -> Unit = {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             }
-        )
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = android.net.Uri.fromParts("package", context.packageName, null)
+            }
+        }
+        runCatching { context.startActivity(intent) }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -68,20 +106,46 @@ fun SettingsScreen(
     ) { isGranted ->
         hasPermission = isGranted
         if (isGranted) {
+            denialCount = 0
             viewModel.toggleNotifications(true)
             val sent = viewModel.sendTestNotification()
             if (sent) {
                 Toast.makeText(context, "¡Permiso concedido! Alerta enviada", Toast.LENGTH_SHORT).show()
             }
         } else {
-            Toast.makeText(context, "Se necesita permiso para mostrar notificaciones", Toast.LENGTH_LONG).show()
+            denialCount++
+            val activity = context as? Activity
+            val permanentlyDenied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                activity != null &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS) &&
+                denialCount >= 2
+            if (permanentlyDenied) {
+                Toast.makeText(context, "Habilitá las notificaciones desde Ajustes del sistema", Toast.LENGTH_LONG).show()
+                openSystemNotificationSettings()
+            } else {
+                Toast.makeText(context, "Se necesita permiso para mostrar notificaciones", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val requestNotificationPermission: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val activity = context as? Activity
+            val shouldOpenSettings = denialCount >= 2 &&
+                activity != null &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS)
+            if (shouldOpenSettings) {
+                openSystemNotificationSettings()
+            } else {
+                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
     val onToggleNotifications: (Boolean) -> Unit = { enable ->
         if (enable) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPermission) {
-                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                requestNotificationPermission()
             } else {
                 viewModel.toggleNotifications(true)
             }
@@ -90,11 +154,58 @@ fun SettingsScreen(
         }
     }
 
-    // Si algún dialog está abierto, interceptamos el gesto "Atrás" para cerrarlo
-    // en lugar de navegar a la pantalla anterior.
-    BackHandler(enabled = showGoalDialog || showAboutDialog) {
+    val createBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                runCatching {
+                    val json = viewModel.createBackupJson()
+                    context.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("No se pudo abrir el archivo destino")
+                }.onSuccess {
+                    Toast.makeText(context, "Respaldo JSON guardado correctamente", Toast.LENGTH_SHORT).show()
+                }.onFailure {
+                    Toast.makeText(context, "Error al guardar respaldo: ${it.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val restoreBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                runCatching {
+                    val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.bufferedReader(Charsets.UTF_8).readText()
+                    } ?: error("No se pudo leer el archivo")
+                    viewModel.restoreBackupJson(raw).getOrThrow()
+                }.onSuccess { summary ->
+                    Toast.makeText(
+                        context,
+                        "Restaurado: ${summary.restoredDays} días y ${summary.restoredLimits} límites",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure {
+                    Toast.makeText(context, "No se pudo restaurar: ${it.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    BackHandler(
+        enabled = showGoalDialog || showAboutDialog || showSummaryTimeDialog ||
+            showQuietHoursDialog || showLimitsDialog || showIgnoredDialog
+    ) {
         showGoalDialog = false
         showAboutDialog = false
+        showSummaryTimeDialog = false
+        showQuietHoursDialog = false
+        showLimitsDialog = false
+        showIgnoredDialog = false
     }
 
     Column(
@@ -139,6 +250,44 @@ fun SettingsScreen(
                 }
             )
 
+            // Límites por aplicación (panel centralizado)
+            SettingItem(
+                icon = Icons.Outlined.Timer,
+                title = "Límites por aplicación",
+                subtitle = if (appLimits.isEmpty()) "Sin límites individuales activos" else "${appLimits.size} ${if (appLimits.size == 1) "app limitada" else "apps limitadas"}",
+                iconTint = NeonCyan,
+                onClick = {
+                    viewModel.refreshTodayApps()
+                    showLimitsDialog = true
+                },
+                action = {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            )
+
+            // Apps ignoradas
+            SettingItem(
+                icon = Icons.Outlined.VisibilityOff,
+                title = "Apps ignoradas",
+                subtitle = if (ignoredPackages.isEmpty()) "Todas las apps elegibles se contabilizan" else "${ignoredPackages.size} ${if (ignoredPackages.size == 1) "app excluida" else "apps excluidas"}",
+                iconTint = NeonOrange,
+                onClick = {
+                    viewModel.refreshTodayApps()
+                    showIgnoredDialog = true
+                },
+                action = {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            )
+
             // Notificaciones
             SettingItem(
                 icon = Icons.Outlined.Notifications,
@@ -158,8 +307,45 @@ fun SettingsScreen(
                 }
             )
 
-            // Tarjeta de pruebas de notificación cuando están activadas
             if (notificationsEnabled) {
+                val summaryTimeText = String.format(Locale.getDefault(), "%02d:%02d hs", summaryHour, summaryMinute)
+                SettingItem(
+                    icon = Icons.Outlined.Bedtime,
+                    title = "Horario de resumen nocturno",
+                    subtitle = "Cierre diario programado a las $summaryTimeText",
+                    iconTint = NeonPurple,
+                    onClick = { showSummaryTimeDialog = true },
+                    action = {
+                        Text(
+                            text = summaryTimeText,
+                            color = NeonPurple,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                )
+
+                val quietSubtitle = if (quietHoursEnabled) {
+                    String.format(Locale.getDefault(), "Sin alertas de %02d:00 a %02d:00 hs", quietStartHour, quietEndHour)
+                } else {
+                    "Alertas activas las 24 horas"
+                }
+                SettingItem(
+                    icon = Icons.Outlined.DoNotDisturbOn,
+                    title = "Horas de silencio",
+                    subtitle = quietSubtitle,
+                    iconTint = NeonCyan,
+                    onClick = { showQuietHoursDialog = true },
+                    action = {
+                        Text(
+                            text = if (quietHoursEnabled) "Activo" else "Inactivo",
+                            color = if (quietHoursEnabled) NeonCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                )
+
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -210,17 +396,13 @@ fun SettingsScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "Permiso de Android requerido. Tocá 'Conceder permiso' para activar las alertas.",
+                                        text = "Permiso de Android requerido. Tocá 'Permitir' para activar las alertas.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = NeonRed,
                                         modifier = Modifier.weight(1f)
                                     )
                                     Button(
-                                        onClick = {
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                            }
-                                        },
+                                        onClick = requestNotificationPermission,
                                         colors = ButtonDefaults.buttonColors(containerColor = NeonRed),
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                         shape = RoundedCornerShape(8.dp)
@@ -231,7 +413,7 @@ fun SettingsScreen(
                             }
                         } else {
                             Text(
-                                text = "Presioná para recibir una alerta inmediata o simular el resumen nocturno de las 22:00 hs.",
+                                text = "Presioná para recibir una alerta inmediata o simular el resumen de las $summaryTimeText.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -244,7 +426,7 @@ fun SettingsScreen(
                             OutlinedButton(
                                 onClick = {
                                     if (!hasPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        requestNotificationPermission()
                                     } else {
                                         val sent = viewModel.sendTestNotification()
                                         if (sent) {
@@ -265,7 +447,7 @@ fun SettingsScreen(
                             OutlinedButton(
                                 onClick = {
                                     if (!hasPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        requestNotificationPermission()
                                     } else {
                                         viewModel.triggerDailySummaryTest()
                                         Toast.makeText(context, "Generando resumen diario...", Toast.LENGTH_SHORT).show()
@@ -281,8 +463,8 @@ fun SettingsScreen(
                         }
 
                         if (onNavigateToSummary != null) {
-                            val isNight = remember {
-                                val h = java.time.LocalTime.now().hour
+                            val isNight = remember(resumeTick) {
+                                val h = LocalTime.now().hour
                                 h >= 21 || h < 5
                             }
                             TextButton(
@@ -311,108 +493,10 @@ fun SettingsScreen(
                 }
             }
 
-            // Sección de Apariencia y Tema
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ),
-                border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.2f))
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .background(NeonGreen.copy(alpha = 0.15f), RoundedCornerShape(10.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = when (themeMode) {
-                                    com.timelens.app.domain.model.ThemeMode.SYSTEM -> Icons.Outlined.BrightnessAuto
-                                    com.timelens.app.domain.model.ThemeMode.DARK -> Icons.Outlined.DarkMode
-                                    com.timelens.app.domain.model.ThemeMode.LIGHT -> Icons.Outlined.LightMode
-                                },
-                                contentDescription = null,
-                                tint = NeonGreen,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-
-                        Column {
-                            Text(
-                                text = "Tema y Apariencia",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = when (themeMode) {
-                                    com.timelens.app.domain.model.ThemeMode.SYSTEM -> "Siguiendo el tema del dispositivo"
-                                    com.timelens.app.domain.model.ThemeMode.DARK -> "Modo oscuro con acentos neón"
-                                    com.timelens.app.domain.model.ThemeMode.LIGHT -> "Modo claro de alta legibilidad"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // Selector de 3 modos (Sistema, Oscuro, Claro)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val modes = listOf(
-                            Triple(com.timelens.app.domain.model.ThemeMode.SYSTEM, "Sistema", Icons.Outlined.BrightnessAuto),
-                            Triple(com.timelens.app.domain.model.ThemeMode.DARK, "Oscuro", Icons.Outlined.DarkMode),
-                            Triple(com.timelens.app.domain.model.ThemeMode.LIGHT, "Claro", Icons.Outlined.LightMode)
-                        )
-
-                        modes.forEach { (mode, label, icon) ->
-                            val isSelected = themeMode == mode
-                            OutlinedButton(
-                                onClick = { viewModel.setThemeMode(mode) },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (isSelected) NeonGreen.copy(alpha = 0.15f) else Color.Transparent
-                                ),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSelected) NeonGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                                ),
-                                contentPadding = PaddingValues(vertical = 10.dp, horizontal = 4.dp)
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = label,
-                                        tint = if (isSelected) NeonGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (isSelected) NeonGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            ThemeSelectorCard(
+                themeMode = themeMode,
+                onSelectTheme = { viewModel.setThemeMode(it) }
+            )
 
             // Exportar datos CSV
             SettingItem(
@@ -422,12 +506,8 @@ fun SettingsScreen(
                 iconTint = NeonPurple,
                 onClick = {
                     viewModel.exportDataCsv(
-                        onSuccess = { chooserIntent ->
-                            context.startActivity(chooserIntent)
-                        },
-                        onEmpty = {
-                            Toast.makeText(context, "Aún no hay historial guardado para exportar", Toast.LENGTH_SHORT).show()
-                        }
+                        onSuccess = { chooserIntent -> context.startActivity(chooserIntent) },
+                        onEmpty = { Toast.makeText(context, "Aún no hay historial guardado para exportar", Toast.LENGTH_SHORT).show() }
                     )
                 },
                 action = {
@@ -439,6 +519,38 @@ fun SettingsScreen(
                 }
             )
 
+            // Backup local JSON
+            SettingItem(
+                icon = Icons.Outlined.SaveAlt,
+                title = "Crear respaldo local (JSON)",
+                subtitle = "Guardar historial, límites y preferencias en un archivo",
+                iconTint = NeonGreen,
+                onClick = { createBackupLauncher.launch("timelens_backup_${LocalDate.now()}.json") },
+                action = {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = NeonGreen
+                    )
+                }
+            )
+
+            // Restaurar desde JSON
+            SettingItem(
+                icon = Icons.Outlined.Restore,
+                title = "Restaurar respaldo (JSON)",
+                subtitle = "Importar un archivo de respaldo guardado previamente",
+                iconTint = NeonBlue,
+                onClick = { restoreBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                action = {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = NeonBlue
+                    )
+                }
+            )
+
             // Compartir TimeLens
             SettingItem(
                 icon = Icons.Outlined.Share,
@@ -446,9 +558,7 @@ fun SettingsScreen(
                 subtitle = "Recomendar la app a un amigo",
                 iconTint = NeonCyan,
                 onClick = {
-                    viewModel.shareApp { chooserIntent ->
-                        context.startActivity(chooserIntent)
-                    }
+                    viewModel.shareApp { chooserIntent -> context.startActivity(chooserIntent) }
                 },
                 action = {
                     Icon(
@@ -486,288 +596,70 @@ fun SettingsScreen(
         }
     }
 
-    // Dialog: Seleccionar Límite Diario de Uso
     if (showGoalDialog) {
-        AlertDialog(
-            onDismissRequest = { showGoalDialog = false },
-            title = { Text("Definir límite diario de uso", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Seleccioná el límite máximo de horas de pantalla que no querés superar en el día (mantenerte por debajo mejorará tu bienestar):",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    listOf(2, 3, 4, 5, 6, 7, 8, 9).forEach { hours ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    viewModel.setDailyGoal(hours)
-                                    showGoalDialog = false
-                                    Toast.makeText(context, "Límite diario fijado en máx. ${hours}h", Toast.LENGTH_SHORT).show()
-                                },
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (hours == dailyGoal) NeonOrange.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surface
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Máximo $hours horas",
-                                    fontWeight = if (hours == dailyGoal) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (hours == dailyGoal) NeonOrange else MaterialTheme.colorScheme.onSurface
-                                )
-                                if (hours == dailyGoal) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Check,
-                                        contentDescription = null,
-                                        tint = NeonOrange
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+        DailyGoalDialog(
+            dailyGoal = dailyGoal,
+            onSelectGoal = { hours ->
+                viewModel.setDailyGoal(hours)
+                Toast.makeText(context, "Límite diario fijado en máx. ${hours}h", Toast.LENGTH_SHORT).show()
             },
-            confirmButton = {
-                TextButton(onClick = { showGoalDialog = false }) {
-                    Text("Cerrar", color = NeonBlue)
-                }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
+            onDismiss = { showGoalDialog = false }
         )
     }
 
-    // Dialog: Acerca de (Completamente Mejorado y Visual)
+    if (showSummaryTimeDialog) {
+        SummaryTimeDialog(
+            currentHour = summaryHour,
+            currentMinute = summaryMinute,
+            onSave = { h, m ->
+                viewModel.setDailySummaryTime(h, m)
+                Toast.makeText(
+                    context,
+                    String.format(Locale.getDefault(), "Resumen programado a las %02d:%02d hs", h, m),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { showSummaryTimeDialog = false }
+        )
+    }
+
+    if (showQuietHoursDialog) {
+        QuietHoursDialog(
+            enabled = quietHoursEnabled,
+            startHour = quietStartHour,
+            endHour = quietEndHour,
+            onSave = { enabled, start, end ->
+                viewModel.setQuietHoursEnabled(enabled)
+                viewModel.setQuietHours(start, end)
+                Toast.makeText(context, "Horas de silencio actualizadas", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showQuietHoursDialog = false }
+        )
+    }
+
+    if (showLimitsDialog) {
+        ManageAppLimitsDialog(
+            appLimits = appLimits,
+            todayApps = todayApps,
+            resolveAppName = viewModel::resolveAppName,
+            onSetLimit = viewModel::setAppLimit,
+            onRemoveLimit = viewModel::removeAppLimit,
+            onDismiss = { showLimitsDialog = false }
+        )
+    }
+
+    if (showIgnoredDialog) {
+        IgnoredAppsDialog(
+            ignoredPackages = ignoredPackages,
+            todayApps = todayApps,
+            resolveAppName = viewModel::resolveAppName,
+            onAddIgnored = viewModel::addIgnoredPackage,
+            onRemoveIgnored = viewModel::removeIgnoredPackage,
+            onDismiss = { showIgnoredDialog = false }
+        )
+    }
+
     if (showAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAboutDialog = false },
-            title = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier.size(44.dp),
-                        shape = CircleShape,
-                        color = NeonBlue.copy(alpha = 0.2f)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Outlined.RemoveRedEye,
-                                contentDescription = null,
-                                tint = NeonBlue,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                    }
-                    Column {
-                        Text(
-                            text = "TimeLens",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Consciencia & Bienestar Digital",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = NeonBlue
-                        )
-                    }
-                }
-            },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(top = 4.dp)
-                ) {
-                    // Card Misión
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.TrackChanges,
-                                    contentDescription = null,
-                                    tint = NeonPurple,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Nuestra Misión",
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = NeonPurple
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Ayudarte a comprender tus hábitos de uso del teléfono y construir una relación consciente y saludable con la tecnología.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // Card Privacidad
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Shield,
-                                    contentDescription = null,
-                                    tint = NeonGreen,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "100% Local & Privado",
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = NeonGreen
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Tus estadísticas nunca salen de este teléfono. No existen servidores externos, telemetría ni rastreadores de publicidad.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // Card Desarrollador
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Person,
-                                    contentDescription = null,
-                                    tint = NeonOrange,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Creador",
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = NeonOrange
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Desarrollado por Martín Ratti en colaboración con Antigravity.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = "Versión ${BuildConfig.VERSION_NAME} • Código Abierto",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.align(Alignment.CenterHorizontally)
-                    )
-                }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/martin-ratti/TimeLens"))
-                                context.startActivity(intent)
-                            }
-                        },
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonBlue)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Code,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("GitHub")
-                    }
-                    Button(
-                        onClick = { showAboutDialog = false },
-                        colors = ButtonDefaults.buttonColors(containerColor = NeonBlue)
-                    ) {
-                        Text("Cerrar", color = Color.Black, fontWeight = FontWeight.Bold)
-                    }
-                }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
-        )
-    }
-}
-
-@Composable
-fun SettingItem(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    iconTint: Color,
-    onClick: () -> Unit = {},
-    action: @Composable () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = MaterialTheme.shapes.medium,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() }
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(24.dp)
-            )
-            Spacer(modifier = Modifier.width(16.dp))
-            Column(
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            action()
-        }
+        AboutTimeLensDialog(onDismiss = { showAboutDialog = false })
     }
 }

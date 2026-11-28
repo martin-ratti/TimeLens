@@ -4,14 +4,11 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -25,10 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +37,11 @@ import com.timelens.app.presentation.components.StatCard
 import com.timelens.app.presentation.components.WeeklyBarChart
 import com.timelens.app.presentation.theme.*
 import com.timelens.app.util.TimeFormatter
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,7 +52,13 @@ fun AppDetailScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val appLimitMinutes by viewModel.appLimitMinutes.collectAsStateWithLifecycle()
+    val customCategory by viewModel.customCategory.collectAsStateWithLifecycle()
+    val isIgnored by viewModel.isIgnored.collectAsStateWithLifecycle()
+
     var showLimitDialog by rememberSaveable { mutableStateOf(false) }
+    var showCategoryDialog by rememberSaveable { mutableStateOf(false) }
+    var showIgnoreDialog by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
 
     Scaffold(
         topBar = {
@@ -121,7 +126,10 @@ fun AppDetailScreen(
                     AppDetailContent(
                         detail = state.appDetail,
                         appLimitMinutes = appLimitMinutes,
-                        onOpenLimitDialog = { showLimitDialog = true }
+                        isIgnored = isIgnored,
+                        onOpenLimitDialog = { showLimitDialog = true },
+                        onOpenCategoryDialog = { showCategoryDialog = true },
+                        onOpenIgnoreDialog = { showIgnoreDialog = true }
                     )
 
                     if (showLimitDialog) {
@@ -131,6 +139,38 @@ fun AppDetailScreen(
                             onSaveLimit = { viewModel.setAppLimit(it) },
                             onRemoveLimit = { viewModel.removeAppLimit() },
                             onDismiss = { showLimitDialog = false }
+                        )
+                    }
+
+                    if (showCategoryDialog) {
+                        AppCategoryPickerDialog(
+                            appName = state.appDetail.appName,
+                            currentCategory = state.appDetail.category,
+                            hasCustomOverride = customCategory != null,
+                            onSelectCategory = { viewModel.setCustomCategory(it) },
+                            onResetCategory = { viewModel.resetCustomCategory() },
+                            onDismiss = { showCategoryDialog = false }
+                        )
+                    }
+
+                    if (showIgnoreDialog) {
+                        IgnoreAppConfirmDialog(
+                            appName = state.appDetail.appName,
+                            isIgnored = isIgnored,
+                            onConfirm = {
+                                val nextIgnored = !isIgnored
+                                viewModel.toggleIgnored(nextIgnored)
+                                val msg = if (nextIgnored) {
+                                    "${state.appDetail.appName} se excluyó del conteo"
+                                } else {
+                                    "${state.appDetail.appName} volvió al conteo"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                if (nextIgnored) {
+                                    onNavigateBack()
+                                }
+                            },
+                            onDismiss = { showIgnoreDialog = false }
                         )
                     }
                 }
@@ -143,7 +183,10 @@ fun AppDetailScreen(
 fun AppDetailContent(
     detail: AppDetailInfo,
     appLimitMinutes: Int? = null,
-    onOpenLimitDialog: () -> Unit = {}
+    isIgnored: Boolean = false,
+    onOpenLimitDialog: () -> Unit = {},
+    onOpenCategoryDialog: () -> Unit = {},
+    onOpenIgnoreDialog: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
@@ -190,30 +233,20 @@ fun AppDetailContent(
                             border = BorderStroke(1.dp, categoryColor.copy(alpha = 0.35f))
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                when (val icon = detail.icon) {
-                                    is ImageBitmap -> {
-                                        Image(
-                                            bitmap = icon,
-                                            contentDescription = "Logo de ${detail.appName}",
-                                            modifier = Modifier.size(38.dp)
-                                        )
-                                    }
-                                    is ImageVector -> {
-                                        Icon(
-                                            imageVector = icon,
-                                            contentDescription = "Logo de ${detail.appName}",
-                                            tint = categoryColor,
-                                            modifier = Modifier.size(34.dp)
-                                        )
-                                    }
-                                    else -> {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Apps,
-                                            contentDescription = null,
-                                            tint = categoryColor,
-                                            modifier = Modifier.size(34.dp)
-                                        )
-                                    }
+                                val icon: ImageBitmap? = detail.icon
+                                if (icon != null) {
+                                    Image(
+                                        bitmap = icon,
+                                        contentDescription = "Logo de ${detail.appName}",
+                                        modifier = Modifier.size(38.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Apps,
+                                        contentDescription = null,
+                                        tint = categoryColor,
+                                        modifier = Modifier.size(34.dp)
+                                    )
                                 }
                             }
                         }
@@ -236,15 +269,27 @@ fun AppDetailContent(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = categoryColor.copy(alpha = 0.15f)
+                                    color = categoryColor.copy(alpha = 0.15f),
+                                    modifier = Modifier.clickable(onClick = onOpenCategoryDialog)
                                 ) {
-                                    Text(
-                                        text = detail.category.displayName,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = categoryColor,
-                                        fontWeight = FontWeight.SemiBold,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
+                                    ) {
+                                        Text(
+                                            text = detail.category.displayName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = categoryColor,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Outlined.Edit,
+                                            contentDescription = "Cambiar categoría",
+                                            tint = categoryColor,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
                                 }
 
                                 if (sharePercent > 0) {
@@ -269,10 +314,10 @@ fun AppDetailContent(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Botones de acción rápida: Abrir app y Ajustes del sistema
+                    // Botones de acción rápida: Abrir app, Ajustes del sistema e Ignorar
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
                             onClick = {
@@ -286,20 +331,21 @@ fun AppDetailContent(
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, categoryColor.copy(alpha = 0.45f)),
-                            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 10.dp)
+                            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 8.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                                 tint = categoryColor
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Abrir app",
+                                text = "Abrir",
                                 color = categoryColor,
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
 
@@ -319,18 +365,40 @@ fun AppDetailContent(
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 10.dp)
+                            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 8.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Settings,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Ajustes de app",
+                                text = "Sistema",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 12.sp,
+                                maxLines = 1
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenIgnoreDialog,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, (if (isIgnored) NeonGreen else NeonOrange).copy(alpha = 0.4f)),
+                            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.VisibilityOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                                tint = if (isIgnored) NeonGreen else NeonOrange
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isIgnored) "Incluir" else "Ignorar",
+                                color = if (isIgnored) NeonGreen else NeonOrange,
                                 fontSize = 12.sp,
                                 maxLines = 1
                             )
@@ -349,7 +417,7 @@ fun AppDetailContent(
             )
         }
 
-        // Grid de 6 KPIs Enriquecidos (3 filas de 2 tarjetas)
+        // Grid de 6 KPIs Enriquecidos
         item {
             val frequencyText = remember(detail.sessionCount, detail.hourlyUsageMs, detail.lastUsedTimestampMs) {
                 val activeHours = detail.hourlyUsageMs.filter { it.value > 0L }.keys
@@ -368,10 +436,10 @@ fun AppDetailContent(
                         }
                     }
                     detail.lastUsedTimestampMs > 0L -> {
-                        val lastTime = java.time.Instant.ofEpochMilli(detail.lastUsedTimestampMs)
-                            .atZone(java.time.ZoneId.systemDefault())
+                        val lastTime = Instant.ofEpochMilli(detail.lastUsedTimestampMs)
+                            .atZone(ZoneId.systemDefault())
                             .toLocalTime()
-                        String.format(java.util.Locale.getDefault(), "Últ. vez %02d:%02d hs", lastTime.hour, lastTime.minute)
+                        String.format(Locale.getDefault(), "Últ. vez %02d:%02d hs", lastTime.hour, lastTime.minute)
                     }
                     detail.sessionCount == 1 -> "1 apertura hoy"
                     else -> "Sin aperturas hoy"
@@ -456,7 +524,12 @@ fun AppDetailContent(
                 else -> Icons.AutoMirrored.Outlined.TrendingFlat
             }
 
-            val peakHourFormatted = String.format("%02d:00 hs", detail.peakHour)
+            val hasUsageToday = detail.totalTimeMs > 0L
+            val peakHourFormatted = if (hasUsageToday) {
+                String.format(Locale.getDefault(), "%02d:00 hs", detail.peakHour)
+            } else {
+                "Sin datos"
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -466,7 +539,7 @@ fun AppDetailContent(
                     icon = Icons.Outlined.Schedule,
                     title = "Horario pico",
                     value = peakHourFormatted,
-                    subtitle = "Mayor concentración",
+                    subtitle = if (hasUsageToday) "Mayor concentración" else "Sin actividad hoy",
                     accentColor = NeonCyan,
                     horizontalAlignment = Alignment.Start,
                     modifier = Modifier.weight(1f)
@@ -483,9 +556,14 @@ fun AppDetailContent(
             }
         }
 
-        // Consejo de Bienestar Contextual para esta App
+        // Consejo de Bienestar Contextual
         item {
             AppWellnessInsightCard(detail = detail)
+        }
+
+        // Línea de tiempo real de sesiones del día
+        item {
+            AppSessionsTimelineCard(sessions = detail.sessions)
         }
 
         // Hourly Usage Breakdown
@@ -519,13 +597,13 @@ fun AppDetailContent(
                             )
                         }
 
-                        if (detail.hourlyUsageMs.any { it.value > 0 }) {
+                        if (detail.totalTimeMs > 0L && detail.hourlyUsageMs.any { it.value > 0 }) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = NeonCyan.copy(alpha = 0.15f)
                             ) {
                                 Text(
-                                    text = "Pico: ${String.format("%02d:00", detail.peakHour)} hs",
+                                    text = "Pico: ${String.format(Locale.getDefault(), "%02d:00", detail.peakHour)} hs",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = NeonCyan,
                                     fontWeight = FontWeight.Bold,
@@ -540,7 +618,7 @@ fun AppDetailContent(
                     HourlyBarChart(
                         hourlyUsageMs = detail.hourlyUsageMs,
                         barColor = NeonBlue,
-                        peakHour = detail.peakHour,
+                        peakHour = if (detail.totalTimeMs > 0L) detail.peakHour else null,
                         peakColor = NeonCyan
                     )
                 }
@@ -591,15 +669,15 @@ fun AppDetailContent(
 
                     if (detail.weeklyHistory.isNotEmpty()) {
                         val fullDateFormatter = remember {
-                            java.time.format.DateTimeFormatter.ofPattern("EEEE d 'de' MMMM", java.util.Locale("es", "ES"))
+                            DateTimeFormatter.ofPattern("EEEE d 'de' MMMM", Locale("es", "ES"))
                         }
                         val shortDateFormatter = remember {
-                            java.time.format.DateTimeFormatter.ofPattern("d/M", java.util.Locale("es", "ES"))
+                            DateTimeFormatter.ofPattern("d/M", Locale("es", "ES"))
                         }
                         val dayNames = remember(detail.weeklyHistory) {
                             detail.weeklyHistory.map { (dateStr, _) ->
                                 runCatching {
-                                    java.time.LocalDate.parse(dateStr)
+                                    LocalDate.parse(dateStr)
                                         .format(fullDateFormatter)
                                         .replaceFirstChar { it.uppercase() }
                                 }.getOrDefault(dateStr)
@@ -608,7 +686,7 @@ fun AppDetailContent(
                         val xAxisLabels = remember(detail.weeklyHistory) {
                             detail.weeklyHistory.map { (dateStr, _) ->
                                 runCatching {
-                                    java.time.LocalDate.parse(dateStr).format(shortDateFormatter)
+                                    LocalDate.parse(dateStr).format(shortDateFormatter)
                                 }.getOrDefault(dateStr.takeLast(5))
                             }
                         }
@@ -636,350 +714,4 @@ fun AppDetailContent(
             }
         }
     }
-}
-
-@Composable
-fun AppLimitCard(
-    detail: AppDetailInfo,
-    appLimitMinutes: Int?,
-    onOpenLimitDialog: () -> Unit
-) {
-    val usedMinutes = (detail.totalTimeMs / (60 * 1000L)).toInt()
-    val hasLimit = appLimitMinutes != null && appLimitMinutes > 0
-    val isExceeded = hasLimit && usedMinutes >= (appLimitMinutes ?: 0)
-    val isNearLimit = hasLimit && !isExceeded && usedMinutes >= ((appLimitMinutes ?: 0) * 0.8)
-
-    val accentColor = when {
-        isExceeded -> NeonRed
-        isNearLimit -> NeonOrange
-        hasLimit -> NeonCyan
-        else -> NeonBlue
-    }
-
-    val progress = if (hasLimit) {
-        (usedMinutes.toFloat() / appLimitMinutes!!).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-
-    val animatedProgress by animateFloatAsState(
-        targetValue = progress,
-        animationSpec = tween(durationMillis = 600),
-        label = "appLimitProgress"
-    )
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.3f))
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(accentColor.copy(alpha = 0.15f), RoundedCornerShape(10.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                isExceeded -> Icons.Outlined.WarningAmber
-                                isNearLimit -> Icons.Outlined.HourglassTop
-                                else -> Icons.Outlined.Timer
-                            },
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    Column {
-                        Text(
-                            text = "Límite Diario",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        val remainingMins = if (hasLimit) {
-                            appLimitMinutes!! - usedMinutes
-                        } else {
-                            0
-                        }
-                        Text(
-                            text = when {
-                                !hasLimit -> "Sin límite configurado"
-                                isExceeded -> "Superado por ${usedMinutes - (appLimitMinutes ?: 0)} min"
-                                isNearLimit -> "Te quedan solo $remainingMins min (80% alcanzado)"
-                                else -> "Te quedan $remainingMins min para hoy"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isExceeded) NeonRed else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                TextButton(
-                    onClick = onOpenLimitDialog,
-                    colors = ButtonDefaults.textButtonColors(contentColor = accentColor)
-                ) {
-                    Text(
-                        text = if (hasLimit) "Modificar" else "Definir",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            if (hasLimit) {
-                val percentage = (usedMinutes.toFloat() / appLimitMinutes!! * 100).toInt()
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${usedMinutes}m de ${appLimitMinutes}m",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "$percentage%",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Bold,
-                            color = accentColor
-                        )
-                    }
-
-                    LinearProgressIndicator(
-                        progress = { animatedProgress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = accentColor,
-                        trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AppWellnessInsightCard(detail: AppDetailInfo) {
-    val orangeColor = NeonOrange
-    val purpleColor = NeonPurple
-    val blueColor = NeonBlue
-    val greenColor = NeonGreen
-    val insight = remember(detail, orangeColor, purpleColor, blueColor, greenColor) {
-        when {
-            detail.totalTimeMs > 2 * 60 * 60 * 1000L -> {
-                Triple(
-                    Icons.Outlined.Lightbulb,
-                    orangeColor,
-                    "Uso elevado hoy (${TimeFormatter.formatMillisToShort(detail.totalTimeMs)}). Establecer un límite diario te ayudará a liberar tiempo para otras actividades."
-                )
-            }
-            detail.longestSessionMs > 45 * 60 * 1000L -> {
-                Triple(
-                    Icons.Outlined.Visibility,
-                    purpleColor,
-                    "Sesión continua prolongada de ${TimeFormatter.formatMillisToShort(detail.longestSessionMs)}. Aplicá la regla 20-20-20: cada 20 minutos mirá a lo lejos 20 segundos para relajar la vista."
-                )
-            }
-            detail.peakHour >= 22 || detail.peakHour < 5 -> {
-                Triple(
-                    Icons.Outlined.Bedtime,
-                    purpleColor,
-                    "Tu mayor actividad en esta app ocurre de noche (${String.format("%02d:00", detail.peakHour)} hs). Reducir el uso antes de dormir mejora el descanso profundo."
-                )
-            }
-            detail.sessionCount >= 15 -> {
-                Triple(
-                    Icons.Outlined.NotificationsPaused,
-                    blueColor,
-                    "Aperturas muy frecuentes (${detail.sessionCount} veces). Si entrás por impulso, silenciar sus notificaciones puede reducir las interrupciones."
-                )
-            }
-            detail.category == AppCategory.PRODUCTIVITY -> {
-                Triple(
-                    Icons.Outlined.CenterFocusStrong,
-                    greenColor,
-                    "Herramienta clave de productividad. Mantenés un ritmo de trabajo enfocado y eficiente."
-                )
-            }
-            else -> {
-                Triple(
-                    Icons.Outlined.CheckCircle,
-                    greenColor,
-                    "Patrón de uso equilibrado y bajo control en esta aplicación."
-                )
-            }
-        }
-    }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        border = BorderStroke(1.dp, insight.second.copy(alpha = 0.25f))
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(insight.second.copy(alpha = 0.15f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = insight.first,
-                    contentDescription = null,
-                    tint = insight.second,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Consejo de Bienestar",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = insight.second
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = insight.third,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun AppLimitDialog(
-    appName: String,
-    currentLimitMinutes: Int?,
-    onSaveLimit: (Int) -> Unit,
-    onRemoveLimit: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val options = listOf(15, 30, 45, 60, 90, 120, 180)
-    var selectedMinutes by rememberSaveable { mutableStateOf(currentLimitMinutes ?: 45) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(Icons.Outlined.Timer, contentDescription = null, tint = NeonCyan)
-                Text("Límite diario: $appName", style = MaterialTheme.typography.titleLarge)
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text(
-                    text = "Te avisaremos cuando alcances el 80% y cuando superes tu tiempo límite establecido.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Text(
-                    text = "Duración máxima por día:",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    options.forEach { minutes ->
-                        val isSelected = selectedMinutes == minutes
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { selectedMinutes = minutes },
-                            label = {
-                                Text(
-                                    text = if (minutes >= 60) {
-                                        val h = minutes / 60
-                                        val m = minutes % 60
-                                        if (m == 0) "${h}h" else "${h}h ${m}m"
-                                    } else {
-                                        "${minutes}m"
-                                    }
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = NeonCyan.copy(alpha = 0.2f),
-                                selectedLabelColor = NeonCyan
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = isSelected,
-                                selectedBorderColor = NeonCyan,
-                                borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                            )
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onSaveLimit(selectedMinutes)
-                    onDismiss()
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan)
-            ) {
-                Text("Guardar", color = DarkBackground, fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (currentLimitMinutes != null) {
-                    TextButton(
-                        onClick = {
-                            onRemoveLimit()
-                            onDismiss()
-                        },
-                        colors = ButtonDefaults.textButtonColors(contentColor = NeonRed)
-                    ) {
-                        Text("Quitar límite")
-                    }
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("Cancelar")
-                }
-            }
-        }
-    )
 }

@@ -15,9 +15,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalTime
+import java.util.Locale
 import javax.inject.Inject
 
 sealed interface HomeUiState {
@@ -27,7 +30,8 @@ sealed interface HomeUiState {
         val comparisonText: String = "",
         val dailyGoalHours: Int = 6,
         val wellnessReport: WellnessReport? = null,
-        val nightWellnessReport: WellnessReport? = null
+        val nightWellnessReport: WellnessReport? = null,
+        val appLimits: Map<String, Int> = emptyMap()
     ) : HomeUiState
     data class Error(val message: String) : HomeUiState
     data object MissingPermission : HomeUiState
@@ -54,6 +58,15 @@ class HomeViewModel @Inject constructor(
         return (minutesOfDay.toFloat() / 1440f).coerceIn(0.15f, 1f)
     }
 
+    private fun currentSummaryTimeLabel(): String {
+        return String.format(
+            Locale.getDefault(),
+            "%02d:%02d",
+            prefsManager.summaryHour.value,
+            prefsManager.summaryMinute.value
+        )
+    }
+
     private fun buildComparisonText(
         todayMs: Long,
         yesterdayMs: Long?,
@@ -69,25 +82,40 @@ class HomeViewModel @Inject constructor(
 
     init {
         loadData()
+        observeGoalAndSummaryTime()
+        observeAppLimits()
+        observeUsageOverrides()
+    }
+
+    private fun observeGoalAndSummaryTime() {
         viewModelScope.launch {
-            prefsManager.dailyGoalHours.collect { newGoal ->
+            combine(
+                prefsManager.dailyGoalHours,
+                prefsManager.summaryHour,
+                prefsManager.summaryMinute
+            ) { goal, hour, minute ->
+                Triple(goal, hour, minute)
+            }.collect { (newGoal, hour, minute) ->
                 val current = _uiState.value
-                if (current is HomeUiState.Success && current.dailyGoalHours != newGoal) {
+                if (current is HomeUiState.Success) {
+                    val timeLabel = String.format(Locale.getDefault(), "%02d:%02d", hour, minute)
                     val yesterday = repository.getDaySummary(LocalDate.now().minusDays(1))
                     val fraction = currentDayElapsedFraction()
                     val updatedReport = getWellnessReportUseCase(
-                        current.summary,
-                        yesterday,
-                        newGoal,
+                        summary = current.summary,
+                        yesterday = yesterday,
+                        goalHours = newGoal,
                         isNightReview = false,
-                        dayElapsedFraction = fraction
+                        dayElapsedFraction = fraction,
+                        summaryTimeLabel = timeLabel
                     )
                     val updatedNightReport = getWellnessReportUseCase(
-                        current.summary,
-                        yesterday,
-                        newGoal,
+                        summary = current.summary,
+                        yesterday = yesterday,
+                        goalHours = newGoal,
                         isNightReview = true,
-                        dayElapsedFraction = 1f
+                        dayElapsedFraction = 1f,
+                        summaryTimeLabel = timeLabel
                     )
                     val comparisonText = buildComparisonText(
                         todayMs = current.summary.totalScreenTimeMs,
@@ -106,15 +134,51 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    fun refresh() {
+    private fun observeAppLimits() {
         viewModelScope.launch {
-            _isRefreshing.value = true
+            prefsManager.appLimits.collect { limits ->
+                val current = _uiState.value
+                if (current is HomeUiState.Success && current.appLimits != limits) {
+                    _uiState.value = current.copy(appLimits = limits)
+                }
+            }
+        }
+    }
+
+    private fun observeUsageOverrides() {
+        viewModelScope.launch {
+            combine(
+                prefsManager.customCategories,
+                prefsManager.ignoredPackages
+            ) { cats, ignored -> cats to ignored }
+                .drop(1)
+                .collect {
+                    repository.invalidateCache()
+                    refresh(showIndicator = false)
+                }
+        }
+    }
+
+    fun setAppLimit(packageName: String, minutes: Int) {
+        prefsManager.setAppLimit(packageName, minutes)
+    }
+
+    fun removeAppLimit(packageName: String) {
+        prefsManager.removeAppLimit(packageName)
+    }
+
+    fun refresh(showIndicator: Boolean = true) {
+        viewModelScope.launch {
+            if (showIndicator) {
+                _isRefreshing.value = true
+            }
             try {
                 if (checkUsagePermissionUseCase()) {
                     val summary = getDailySummaryUseCase()
                     val yesterday = repository.getDaySummary(LocalDate.now().minusDays(1))
                     val goal = prefsManager.dailyGoalHours.value
                     val fraction = currentDayElapsedFraction()
+                    val timeLabel = currentSummaryTimeLabel()
                     val comparisonText = buildComparisonText(
                         todayMs = summary.totalScreenTimeMs,
                         yesterdayMs = yesterday?.totalScreenTimeMs,
@@ -122,25 +186,28 @@ class HomeViewModel @Inject constructor(
                         fraction = fraction
                     )
                     val wellnessReport = getWellnessReportUseCase(
-                        summary,
-                        yesterday,
-                        goal,
+                        summary = summary,
+                        yesterday = yesterday,
+                        goalHours = goal,
                         isNightReview = false,
-                        dayElapsedFraction = fraction
+                        dayElapsedFraction = fraction,
+                        summaryTimeLabel = timeLabel
                     )
                     val nightWellnessReport = getWellnessReportUseCase(
-                        summary,
-                        yesterday,
-                        goal,
+                        summary = summary,
+                        yesterday = yesterday,
+                        goalHours = goal,
                         isNightReview = true,
-                        dayElapsedFraction = 1f
+                        dayElapsedFraction = 1f,
+                        summaryTimeLabel = timeLabel
                     )
                     _uiState.value = HomeUiState.Success(
                         summary = summary,
                         comparisonText = comparisonText,
                         dailyGoalHours = goal,
                         wellnessReport = wellnessReport,
-                        nightWellnessReport = nightWellnessReport
+                        nightWellnessReport = nightWellnessReport,
+                        appLimits = prefsManager.appLimits.value
                     )
                 }
             } catch (e: CancellationException) {
@@ -148,7 +215,9 @@ class HomeViewModel @Inject constructor(
             } catch (e: Exception) {
                 // Mantener estado actual si falla el refresh en background
             } finally {
-                _isRefreshing.value = false
+                if (showIndicator) {
+                    _isRefreshing.value = false
+                }
             }
         }
     }
@@ -165,6 +234,7 @@ class HomeViewModel @Inject constructor(
                 val yesterday = repository.getDaySummary(LocalDate.now().minusDays(1))
                 val goal = prefsManager.dailyGoalHours.value
                 val fraction = currentDayElapsedFraction()
+                val timeLabel = currentSummaryTimeLabel()
                 val comparisonText = buildComparisonText(
                     todayMs = summary.totalScreenTimeMs,
                     yesterdayMs = yesterday?.totalScreenTimeMs,
@@ -173,18 +243,20 @@ class HomeViewModel @Inject constructor(
                 )
 
                 val wellnessReport = getWellnessReportUseCase(
-                    summary,
-                    yesterday,
-                    goal,
+                    summary = summary,
+                    yesterday = yesterday,
+                    goalHours = goal,
                     isNightReview = false,
-                    dayElapsedFraction = fraction
+                    dayElapsedFraction = fraction,
+                    summaryTimeLabel = timeLabel
                 )
                 val nightWellnessReport = getWellnessReportUseCase(
-                    summary,
-                    yesterday,
-                    goal,
+                    summary = summary,
+                    yesterday = yesterday,
+                    goalHours = goal,
                     isNightReview = true,
-                    dayElapsedFraction = 1f
+                    dayElapsedFraction = 1f,
+                    summaryTimeLabel = timeLabel
                 )
 
                 _uiState.value = HomeUiState.Success(
@@ -192,7 +264,8 @@ class HomeViewModel @Inject constructor(
                     comparisonText = comparisonText,
                     dailyGoalHours = goal,
                     wellnessReport = wellnessReport,
-                    nightWellnessReport = nightWellnessReport
+                    nightWellnessReport = nightWellnessReport,
+                    appLimits = prefsManager.appLimits.value
                 )
             } catch (e: CancellationException) {
                 throw e

@@ -1,5 +1,7 @@
 package com.timelens.app.presentation.screens.home
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,31 +15,35 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import android.content.Intent
-import android.provider.Settings
 import com.timelens.app.domain.model.AppCategory
 import com.timelens.app.domain.model.DaySummary
 import com.timelens.app.domain.model.WellnessReport
 import com.timelens.app.presentation.components.*
+import com.timelens.app.presentation.navigation.DebriefOpenMode
 import com.timelens.app.presentation.theme.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import com.timelens.app.util.TimeFormatter
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,7 +51,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     onAppClick: (String) -> Unit = {},
     onNavigateToSettings: () -> Unit = {},
-    openDebriefDirectly: Boolean = false,
+    debriefOpenMode: DebriefOpenMode = DebriefOpenMode.NONE,
     onDismissDebrief: () -> Unit = {},
     viewModel: HomeViewModel = hiltViewModel()
 ) {
@@ -53,25 +59,37 @@ fun HomeScreen(
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
-    val currentHour = remember { java.time.LocalTime.now().hour }
+
+    var resumeTick by remember { mutableIntStateOf(0) }
+    val currentHour = remember(resumeTick) { LocalTime.now().hour }
     val isNightHour = currentHour >= 21 || currentHour < 5
 
     var showDebriefSheet by rememberSaveable { mutableStateOf(false) }
     var isNightDebrief by rememberSaveable { mutableStateOf(false) }
+    var showLimitsSheet by rememberSaveable { mutableStateOf(false) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumeTick++
         when (uiState) {
-            is HomeUiState.Success -> viewModel.refresh()
+            is HomeUiState.Success -> viewModel.refresh(showIndicator = false)
             is HomeUiState.MissingPermission -> viewModel.loadData()
             else -> {}
         }
     }
 
-    LaunchedEffect(openDebriefDirectly) {
-        if (openDebriefDirectly) {
-            viewModel.refresh()
-            isNightDebrief = true
-            showDebriefSheet = true
+    LaunchedEffect(debriefOpenMode) {
+        when (debriefOpenMode) {
+            DebriefOpenMode.NIGHT -> {
+                viewModel.refresh(showIndicator = false)
+                isNightDebrief = true
+                showDebriefSheet = true
+            }
+            DebriefOpenMode.AUTO -> {
+                viewModel.refresh(showIndicator = false)
+                isNightDebrief = isNightHour
+                showDebriefSheet = true
+            }
+            DebriefOpenMode.NONE -> Unit
         }
     }
 
@@ -79,8 +97,8 @@ fun HomeScreen(
         val state = uiState as? HomeUiState.Success
         val activeReport = if (isNightDebrief) (state?.nightWellnessReport ?: state?.wellnessReport) else state?.wellnessReport
         if (state != null && activeReport != null) {
-            val dateFormatted = java.time.LocalDate.now().format(
-                java.time.format.DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", java.util.Locale("es", "ES"))
+            val dateFormatted = state.summary.date.format(
+                DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", Locale("es", "ES"))
             ).replaceFirstChar { it.uppercase() }
             val shareHeader = if (isNightDebrief) "🌙 Cierre de Bienestar TimeLens" else "📊 Diagnóstico de Hábitos TimeLens"
             val shareText = buildString {
@@ -100,9 +118,9 @@ fun HomeScreen(
         }
     }
 
-    val todaySubtitle = remember {
-        java.time.LocalDate.now().format(
-            java.time.format.DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", java.util.Locale("es", "ES"))
+    val todaySubtitle = remember(resumeTick) {
+        LocalDate.now().format(
+            DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", Locale("es", "ES"))
         ).replaceFirstChar { it.uppercase() }
     }
 
@@ -207,21 +225,20 @@ fun HomeScreen(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = "Se necesita permiso de acceso a uso para analizar tus sesiones y mostrar tus métricas locales.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(24.dp))
                         Button(
                             onClick = {
                                 try {
-                                    val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                                    context.startActivity(intent)
+                                    context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                                 } catch (e: android.content.ActivityNotFoundException) {
                                     runCatching {
                                         context.startActivity(Intent(Settings.ACTION_SETTINGS))
@@ -266,7 +283,7 @@ fun HomeScreen(
                             text = "Error: ${state.message}",
                             color = NeonRed,
                             style = MaterialTheme.typography.bodyMedium,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         OutlinedButton(
@@ -283,7 +300,7 @@ fun HomeScreen(
                         isRefreshing = isRefreshing,
                         onRefresh = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.refresh()
+                            viewModel.refresh(showIndicator = true)
                         },
                         state = pullRefreshState,
                         modifier = Modifier.fillMaxSize(),
@@ -301,7 +318,10 @@ fun HomeScreen(
                             comparisonText = state.comparisonText,
                             dailyGoalHours = state.dailyGoalHours,
                             wellnessReport = state.wellnessReport,
+                            appLimits = state.appLimits,
+                            isNightHour = isNightHour,
                             onAppClick = onAppClick,
+                            onOpenLimitsPanel = { showLimitsSheet = true },
                             onNavigateToSummary = {
                                 isNightDebrief = isNightHour
                                 showDebriefSheet = true
@@ -330,6 +350,20 @@ fun HomeScreen(
                 )
             }
         }
+
+        if (showLimitsSheet && uiState is HomeUiState.Success) {
+            val success = uiState as HomeUiState.Success
+            ActiveLimitsBottomSheet(
+                appLimits = success.appLimits,
+                todayApps = success.summary.topApps,
+                onAppClick = { pkg ->
+                    showLimitsSheet = false
+                    onAppClick(pkg)
+                },
+                onRemoveLimit = { pkg -> viewModel.removeAppLimit(pkg) },
+                onDismiss = { showLimitsSheet = false }
+            )
+        }
     }
 }
 
@@ -339,7 +373,10 @@ fun HomeContent(
     comparisonText: String,
     dailyGoalHours: Int = 6,
     wellnessReport: WellnessReport? = null,
+    appLimits: Map<String, Int> = emptyMap(),
+    isNightHour: Boolean = false,
     onAppClick: (String) -> Unit = {},
+    onOpenLimitsPanel: () -> Unit = {},
     onNavigateToSummary: () -> Unit = {}
 ) {
     val dailyGoalMs = dailyGoalHours * 60 * 60 * 1000L
@@ -366,7 +403,7 @@ fun HomeContent(
             summary.topApps.filter { (it.category ?: AppCategory.OTHER) == selectedCategory }
         }
     }
-    
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -409,6 +446,7 @@ fun HomeContent(
         }
 
         item(key = "stats_row_2", contentType = "stat_row") {
+            val hasUsage = summary.totalScreenTimeMs > 0L
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -416,8 +454,8 @@ fun HomeContent(
                 StatCard(
                     icon = Icons.Outlined.Schedule,
                     title = "Horario pico",
-                    value = TimeFormatter.getTimeOfDayLabel(summary.peakHour),
-                    subtitle = String.format(java.util.Locale.getDefault(), "%02d:00", summary.peakHour),
+                    value = if (hasUsage) TimeFormatter.getTimeOfDayLabel(summary.peakHour) else "Sin datos",
+                    subtitle = if (hasUsage) String.format(Locale.getDefault(), "%02d:00", summary.peakHour) else "--:--",
                     accentColor = NeonBlue,
                     modifier = Modifier.weight(1f)
                 )
@@ -425,24 +463,33 @@ fun HomeContent(
                     icon = Icons.Outlined.CenterFocusStrong,
                     title = "Más productivo",
                     value = TimeFormatter.getTimeOfDayLabel(summary.productiveHour),
-                    subtitle = String.format(java.util.Locale.getDefault(), "%02d:00", summary.productiveHour),
+                    subtitle = String.format(Locale.getDefault(), "%02d:00", summary.productiveHour),
                     accentColor = NeonGreen,
                     modifier = Modifier.weight(1f)
                 )
             }
         }
 
-        // Resumen de Bienestar: Diagnóstico, Alertas y Consejos
         if (wellnessReport != null) {
             item(key = "wellness_summary", contentType = "wellness") {
                 WellnessSummaryCard(
                     report = wellnessReport,
+                    isNightHour = isNightHour,
                     onViewFullSummary = onNavigateToSummary
                 )
             }
         }
 
-        // Categorías de uso
+        if (appLimits.isNotEmpty()) {
+            item(key = "active_limits_strip", contentType = "limits_strip") {
+                ActiveLimitsSummaryBanner(
+                    appLimits = appLimits,
+                    todayApps = summary.topApps,
+                    onClick = onOpenLimitsPanel
+                )
+            }
+        }
+
         if (categoryUsage.isNotEmpty()) {
             item {
                 Row(
@@ -469,7 +516,6 @@ fun HomeContent(
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Chip "Todas"
                     item(key = "all_categories") {
                         val isSelected = selectedCategory == null
                         Surface(
@@ -612,7 +658,8 @@ fun HomeContent(
                     null
                 }
                 AppUsageCard(
-                    icon = appInfo.icon ?: Icons.Outlined.Apps,
+                    iconBitmap = appInfo.icon,
+                    fallbackIcon = Icons.Outlined.Apps,
                     appName = appInfo.appName,
                     usageTime = TimeFormatter.formatMillisToShort(appInfo.totalTimeMs),
                     progress = appProgress,
@@ -621,8 +668,189 @@ fun HomeContent(
                     category = appInfo.category,
                     rank = if (selectedCategory == null) index + 1 else null,
                     longestSessionText = longestSessionFormatted,
+                    limitMinutes = appLimits[appInfo.packageName],
+                    usedTimeMs = appInfo.totalTimeMs,
                     onClick = { onAppClick(appInfo.packageName) }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveLimitsSummaryBanner(
+    appLimits: Map<String, Int>,
+    todayApps: List<com.timelens.app.domain.model.AppUsageInfo>,
+    onClick: () -> Unit
+) {
+    val usageByPkg = remember(todayApps) { todayApps.associateBy { it.packageName } }
+    val exceededCount = appLimits.count { (pkg, limitMin) ->
+        val usedMin = ((usageByPkg[pkg]?.totalTimeMs ?: 0L) / 60_000L).toInt()
+        usedMin >= limitMin
+    }
+    val nearCount = appLimits.count { (pkg, limitMin) ->
+        val usedMin = ((usageByPkg[pkg]?.totalTimeMs ?: 0L) / 60_000L).toInt()
+        usedMin in (limitMin * 0.8).toInt() until limitMin
+    }
+    val accent = when {
+        exceededCount > 0 -> NeonRed
+        nearCount > 0 -> NeonOrange
+        else -> NeonCyan
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.3f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Timer,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${appLimits.size} ${if (appLimits.size == 1) "límite activo" else "límites activos"}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                val statusText = when {
+                    exceededCount > 0 -> "$exceededCount superado(s) hoy • Tocá para gestionar"
+                    nearCount > 0 -> "$nearCount cerca del límite • Tocá para gestionar"
+                    else -> "Todas las apps dentro de su límite"
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (exceededCount > 0) NeonRed else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Icon(
+                imageVector = Icons.Outlined.ChevronRight,
+                contentDescription = "Gestionar límites",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ActiveLimitsBottomSheet(
+    appLimits: Map<String, Int>,
+    todayApps: List<com.timelens.app.domain.model.AppUsageInfo>,
+    onAppClick: (String) -> Unit,
+    onRemoveLimit: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val usageByPkg = remember(todayApps) { todayApps.associateBy { it.packageName } }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Límites activos por app",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (appLimits.isEmpty()) {
+                Text(
+                    text = "No tenés límites configurados. Entrá a cualquier app para definir un tope diario.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                appLimits.entries.sortedBy { it.key }.forEach { (pkg, limitMinutes) ->
+                    val appInfo = usageByPkg[pkg]
+                    val appName = appInfo?.appName ?: pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                    val usedMinutes = ((appInfo?.totalTimeMs ?: 0L) / 60_000L).toInt()
+                    val ratio = (usedMinutes.toFloat() / limitMinutes).coerceIn(0f, 1f)
+                    val color = when {
+                        usedMinutes >= limitMinutes -> NeonRed
+                        usedMinutes >= (limitMinutes * 0.8) -> NeonOrange
+                        else -> NeonCyan
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, color.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAppClick(pkg) }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = appName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "$usedMinutes min de $limitMinutes min",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = color
+                                    )
+                                }
+                                IconButton(onClick = { onRemoveLimit(pkg) }) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Quitar límite",
+                                        tint = NeonRed
+                                    )
+                                }
+                            }
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = color,
+                                trackColor = color.copy(alpha = 0.14f)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
