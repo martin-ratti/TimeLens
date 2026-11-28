@@ -2,6 +2,7 @@ package com.timelens.app.worker
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.PowerManager
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.timelens.app.data.local.prefs.UserPreferencesManager
@@ -14,6 +15,7 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.CancellationException
 import java.time.LocalDate
+import java.time.LocalTime
 
 class UsageAlertWorker(
     appContext: Context,
@@ -40,9 +42,28 @@ class UsageAlertWorker(
             }
 
             val isManualTest = inputData.getBoolean("IS_MANUAL_TEST", false)
-            val currentHour = java.time.LocalTime.now().hour
-            // Respetar horario de descanso nocturno (23:00 a 07:59 inclusive 23:00..06:59) para no despertar UsageStatsManager
-            if (!isManualTest && isQuietSleepHour(currentHour)) {
+            val currentHour = LocalTime.now().hour
+            if (
+                !isManualTest &&
+                prefsManager.quietHoursEnabled.value &&
+                isQuietSleepHour(
+                    hour = currentHour,
+                    startHour = prefsManager.quietStartHour.value,
+                    endHour = prefsManager.quietEndHour.value
+                )
+            ) {
+                return Result.success()
+            }
+
+            if (!isManualTest) {
+                val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (powerManager?.isInteractive == false) {
+                    return Result.success()
+                }
+            }
+
+            val repository = entryPoint.repository()
+            if (!repository.hasUsagePermission()) {
                 return Result.success()
             }
 
@@ -52,9 +73,8 @@ class UsageAlertWorker(
 
             pruneOldAlertKeys(alertPrefs, today)
 
-            val repository = entryPoint.repository()
             val notificationManager = entryPoint.notificationManager()
-            val summary = repository.getTodaySummary()
+            val summary = repository.getTodaySummary(includeIcons = false)
             val nowMs = System.currentTimeMillis()
 
             // Reiniciar el estado de alertas de sesión larga al cambiar de día
@@ -72,8 +92,10 @@ class UsageAlertWorker(
             val lastGoalDate = alertPrefs.getString("last_goal_alert_date", null)
 
             if (summary.totalScreenTimeMs >= goalMs && lastGoalDate != todayStr) {
-                notificationManager.showGoalExceededNotification(summary.totalScreenTimeMs, goalHours)
-                alertPrefs.edit().putString("last_goal_alert_date", todayStr).apply()
+                val shown = notificationManager.showGoalExceededNotification(summary.totalScreenTimeMs, goalHours)
+                if (shown) {
+                    alertPrefs.edit().putString("last_goal_alert_date", todayStr).apply()
+                }
             }
 
             // 2. Alerta de sesión prolongada (>= 60 min) — SOLO si la sesión está activa o terminó hace <= 25 min
@@ -85,18 +107,19 @@ class UsageAlertWorker(
                 val lastAlertedMs = alertPrefs.getLong("last_long_session_ms", 0L)
                 val lastAlertedApp = alertPrefs.getString("last_long_session_app", "")
 
-                // Notificar si es una nueva app o si pasaron al menos 30 min más de sesión continua
                 val isNewSession = lastAlertedApp != longestSession.appName
                 val exceededAdditionalThreshold = longestSession.durationMs >= (lastAlertedMs + 30 * 60 * 1000L)
 
                 if (isNewSession || exceededAdditionalThreshold) {
                     val sessionMinutes = longestSession.durationMs / 60000L
-                    notificationManager.showLongSessionNotification(longestSession.appName, sessionMinutes)
-                    alertPrefs.edit()
-                        .putString("last_long_session_date", todayStr)
-                        .putString("last_long_session_app", longestSession.appName)
-                        .putLong("last_long_session_ms", longestSession.durationMs)
-                        .apply()
+                    val shown = notificationManager.showLongSessionNotification(longestSession.appName, sessionMinutes)
+                    if (shown) {
+                        alertPrefs.edit()
+                            .putString("last_long_session_date", todayStr)
+                            .putString("last_long_session_app", longestSession.appName)
+                            .putLong("last_long_session_ms", longestSession.durationMs)
+                            .apply()
+                    }
                 }
             }
 
@@ -109,22 +132,24 @@ class UsageAlertWorker(
                     val maxPastSessionMs = pastDays.mapNotNull { it.longestSession?.durationMs }.maxOrNull() ?: 0L
 
                     if (maxPastSessionMs > 0 && longestSession.durationMs > maxPastSessionMs) {
-                        notificationManager.showRecordSessionNotification(
+                        val shown = notificationManager.showRecordSessionNotification(
                             longestSession.appName,
                             TimeFormatter.formatMillisToShort(longestSession.durationMs)
                         )
-                        alertPrefs.edit().putString("last_record_alert_date", todayStr).apply()
+                        if (shown) {
+                            alertPrefs.edit().putString("last_record_alert_date", todayStr).apply()
+                        }
                     }
                 }
             }
 
-            // 4. Alertas de Límites por Aplicación (reutilizando topApps o caché recién cargada)
+            // 4. Alertas de Límites por Aplicación (sin decodificar íconos)
             val appLimits = prefsManager.appLimits.value
             if (appLimits.isNotEmpty()) {
                 val summaryAppsMap = summary.topApps.associateBy { it.packageName }
                 val missingFromSummary = appLimits.keys.any { it !in summaryAppsMap }
                 val appUsageMap = if (missingFromSummary) {
-                    repository.getAppUsageToday().associateBy { it.packageName }
+                    repository.getAppUsageToday(includeIcons = false).associateBy { it.packageName }
                 } else {
                     summaryAppsMap
                 }
@@ -136,23 +161,27 @@ class UsageAlertWorker(
                     val lastAlertLevel = alertPrefs.getInt(limitKey, 0)
 
                     if (usedMinutes >= limitMinutes && lastAlertLevel < 100) {
-                        notificationManager.showAppLimitNotification(
+                        val shown = notificationManager.showAppLimitNotification(
                             packageName = pkg,
                             appName = appUsage.appName,
                             usedMinutes = usedMinutes,
                             limitMinutes = limitMinutes,
                             isExceeded = true
                         )
-                        alertPrefs.edit().putInt(limitKey, 100).apply()
+                        if (shown) {
+                            alertPrefs.edit().putInt(limitKey, 100).apply()
+                        }
                     } else if (usedMinutes >= (limitMinutes * 0.8) && lastAlertLevel < 80) {
-                        notificationManager.showAppLimitNotification(
+                        val shown = notificationManager.showAppLimitNotification(
                             packageName = pkg,
                             appName = appUsage.appName,
                             usedMinutes = usedMinutes,
                             limitMinutes = limitMinutes,
                             isExceeded = false
                         )
-                        alertPrefs.edit().putInt(limitKey, 80).apply()
+                        if (shown) {
+                            alertPrefs.edit().putInt(limitKey, 80).apply()
+                        }
                     }
                 }
             }
@@ -170,8 +199,19 @@ class UsageAlertWorker(
         private const val RETENTION_DAYS = 7L
         private val DATE_SUFFIX_REGEX = Regex("_(\\d{4}-\\d{2}-\\d{2})$")
 
-        fun isQuietSleepHour(hour: Int): Boolean {
-            return hour >= 23 || hour < 8
+        fun isQuietSleepHour(
+            hour: Int,
+            startHour: Int = 23,
+            endHour: Int = 8
+        ): Boolean {
+            val h = ((hour % 24) + 24) % 24
+            val start = ((startHour % 24) + 24) % 24
+            val end = ((endHour % 24) + 24) % 24
+            return when {
+                start == end -> false
+                start > end -> h >= start || h < end
+                else -> h in start until end
+            }
         }
 
         fun pruneOldAlertKeys(prefs: SharedPreferences, today: LocalDate = LocalDate.now()) {

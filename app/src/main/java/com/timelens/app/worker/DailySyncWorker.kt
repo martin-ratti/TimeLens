@@ -29,9 +29,13 @@ class DailySyncWorker(
             )
             val repository = entryPoint.repository()
 
-            // Calculate and save today's summary
-            repository.getTodaySummary()
-            
+            if (!repository.hasUsagePermission()) {
+                return Result.success()
+            }
+
+            // Calculate and save today's summary without decoding icons
+            repository.getTodaySummary(includeIcons = false)
+
             Result.success()
         } catch (e: CancellationException) {
             throw e

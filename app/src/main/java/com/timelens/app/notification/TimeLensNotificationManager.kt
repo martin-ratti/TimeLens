@@ -1,7 +1,6 @@
 package com.timelens.app.notification
 
 import android.Manifest
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -14,6 +13,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.timelens.app.R
 import com.timelens.app.domain.model.DaySummary
+import com.timelens.app.domain.model.WellnessInsight
 import com.timelens.app.presentation.MainActivity
 import com.timelens.app.presentation.navigation.NavRoutes
 import com.timelens.app.util.TimeFormatter
@@ -28,14 +28,13 @@ class TimeLensNotificationManager @Inject constructor(
     companion object {
         const val CHANNEL_ALERTS_ID = "timelens_alerts"
         const val CHANNEL_SUMMARY_ID = "timelens_summary"
-        const val CHANNEL_MONITOR_ID = "timelens_monitor"
+        private const val LEGACY_CHANNEL_MONITOR_ID = "timelens_monitor"
 
         const val NOTIFICATION_ID_GOAL = 1001
         const val NOTIFICATION_ID_LONG_SESSION = 1002
         const val NOTIFICATION_ID_RECORD = 1003
         const val NOTIFICATION_ID_SUMMARY = 1004
         const val NOTIFICATION_ID_TEST = 1005
-        const val NOTIFICATION_ID_SERVICE = 1006
     }
 
     private val notificationManager =
@@ -64,17 +63,9 @@ class TimeLensNotificationManager @Inject constructor(
                 description = "Resumen diario de uso de pantalla y hábitos nocturnos"
             }
 
-            val monitorChannel = NotificationChannel(
-                CHANNEL_MONITOR_ID,
-                "Monitoreo en Segundo Plano",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Monitoreo silencioso en tiempo real del uso de aplicaciones"
-            }
-
             notificationManager.createNotificationChannel(alertsChannel)
             notificationManager.createNotificationChannel(summaryChannel)
-            notificationManager.createNotificationChannel(monitorChannel)
+            runCatching { notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_MONITOR_ID) }
         }
     }
 
@@ -215,7 +206,7 @@ class TimeLensNotificationManager @Inject constructor(
     fun showDailySummaryNotification(
         summary: DaySummary,
         comparisonText: String,
-        insight: com.timelens.app.domain.model.WellnessInsight? = null
+        insight: WellnessInsight? = null
     ): Boolean {
         createNotificationChannels()
         if (!hasNotificationPermission()) {
@@ -288,19 +279,6 @@ class TimeLensNotificationManager @Inject constructor(
 
         notificationManager.notify(NOTIFICATION_ID_TEST, notification)
         return true
-    }
-
-    fun buildForegroundNotification(): Notification {
-        val content = "Monitoreando hábitos de uso y bienestar digital"
-
-        return NotificationCompat.Builder(context, CHANNEL_MONITOR_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("TimeLens activo")
-            .setContentText(content)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setOngoing(true)
-            .setContentIntent(getMainActivityPendingIntent())
-            .build()
     }
 
     fun cancelAll() {
